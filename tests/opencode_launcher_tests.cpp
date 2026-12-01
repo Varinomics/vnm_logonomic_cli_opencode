@@ -318,11 +318,11 @@ int main(int argc, char** argv)
     check(addon::literal_argv("\"C:/a b/opencode.exe\" --model test") ==
         std::vector<std::string>{"C:/a b/opencode.exe", "--model", "test"}, "literal host argv");
 
-    check(opencode::version_is_at_least("1.18.25", 1, 18, 25), "minimum admitted");
-    check(opencode::version_is_at_least("2.0.0-preview.1", 1, 18, 25), "new generation admitted");
-    check(opencode::version_is_at_least("1.18.25+build.7", 1, 18, 25), "build metadata admitted");
-    check(!opencode::version_is_at_least("1.18.25-rc.1", 1, 18, 25), "minimum prerelease refused");
-    check(!opencode::version_is_at_least("1.018.25", 1, 18, 25), "non-semver refused");
+    check(addon::version_is_at_least("1.18.25", 1, 18, 25), "minimum admitted");
+    check(addon::version_is_at_least("2.0.0-preview.1", 1, 18, 25), "new generation admitted");
+    check(addon::version_is_at_least("1.18.25+build.7", 1, 18, 25), "build metadata admitted");
+    check(!addon::version_is_at_least("1.18.25-rc.1", 1, 18, 25), "minimum prerelease refused");
+    check(!addon::version_is_at_least("1.018.25", 1, 18, 25), "non-semver refused");
     check(opencode::parse_version_output("OpenCode CLI version 1.18.25\n", "") == "1.18.25", "labelled output");
     check(opencode::parse_version_output("v1.18.25\n", "warning: startup\n") == "1.18.25", "bare version with warning");
     check(opencode::parse_version_output("opencode 1.18.25\n", "opencode 1.18.26\n").empty(), "contradictory streams");
