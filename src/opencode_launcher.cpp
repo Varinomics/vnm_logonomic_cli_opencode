@@ -5,7 +5,6 @@
 #include <logonomic_cli_addon/sha256.h>
 
 #include <algorithm>
-#include <array>
 #include <charconv>
 #include <cctype>
 #include <cstddef>
@@ -561,26 +560,6 @@ std::optional<std::vector<std::string>> initial_prompt_invocation(
 #endif
 }
 
-bool version_is_at_least(std::string_view version, int major, int minor, int patch)
-{
-    if (!addon::is_semantic_version(version)) return false;
-    std::array<std::string_view, 3> components;
-    auto remaining = version.substr(0, version.find_first_of("-+"));
-    for (auto& component : components) {
-        const auto separator = remaining.find('.');
-        component = remaining.substr(0, separator);
-        if (separator != std::string_view::npos) remaining.remove_prefix(separator + 1);
-    }
-    const std::array minima{major, minor, patch};
-    for (std::size_t index = 0; index < minima.size(); ++index) {
-        const auto minimum = std::to_string(minima[index]);
-        if (components[index].size() != minimum.size()) return components[index].size() > minimum.size();
-        if (components[index] != minimum) return components[index] > minimum;
-    }
-    const auto suffix = version.find_first_of("-+");
-    return suffix == std::string_view::npos || version[suffix] != '-';
-}
-
 std::string parse_version_output(std::string_view output, std::string_view errors)
 {
     constexpr std::string_view labels[] = {"OpenCode CLI", "opencode"};
@@ -831,7 +810,7 @@ std::optional<Verified_launch> verified_launch(
     const auto cache_key = addon::to_hex(digest.finish());
     const auto accepts_version = [&](const std::string& version) {
         return (package_version.empty() || version == package_version) &&
-            version_is_at_least(version, 1, 18, delegated ? 25 : 11);
+            addon::version_is_at_least(version, 1, 18, delegated ? 25 : 11);
     };
     const auto result = [&](const std::string& version) {
         return Verified_launch{
