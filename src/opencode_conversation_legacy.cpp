@@ -303,8 +303,8 @@ bool append_part(const Json& part, addon::Conversation_message& message,
 
 } // namespace
 
-bool append_legacy_message(const Json& info, const std::vector<Json>& parts,
-    addon::Conversation_writer& writer, addon::Contract_failure* failure)
+bool decode_legacy_message(const Json& info, const std::vector<Json>& parts,
+    addon::Conversation_message& message, addon::Contract_failure* failure)
 {
     const auto role = json::text(info, "role");
     if (role != "user" && role != "assistant") {
@@ -313,7 +313,7 @@ bool append_legacy_message(const Json& info, const std::vector<Json>& parts,
     if (role == "assistant" && !optional_flag(info, "summary")) {
         return unavailable(failure, "An OpenCode assistant message has an unsupported summary.");
     }
-    addon::Conversation_message message;
+    message = {};
     message.role = role;
     const bool summary = role == "assistant" && flag(info, "summary");
     for (const auto& part : parts) {
@@ -356,7 +356,14 @@ bool append_legacy_message(const Json& info, const std::vector<Json>& parts,
     if (message.content.empty()) {
         marker(message.content, "[Empty message]");
     }
-    return writer.append(message, failure);
+    return true;
+}
+
+bool append_legacy_message(const Json& info, const std::vector<Json>& parts,
+    addon::Conversation_writer& writer, addon::Contract_failure* failure)
+{
+    addon::Conversation_message message;
+    return decode_legacy_message(info, parts, message, failure) && writer.append(message, failure);
 }
 
 } // namespace opencode

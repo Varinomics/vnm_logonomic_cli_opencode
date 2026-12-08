@@ -1,4 +1,5 @@
 #include "opencode_acp.h"
+#include "opencode_chat.h"
 #include "opencode_authoring.h"
 #include "opencode_conversation.h"
 #include "opencode_launcher.h"
@@ -53,7 +54,7 @@ void recognize(addon::Invocation_context& context)
     context.succeed(addon::encode_recognition(recognition));
 }
 
-void invoke(addon::Invocation_context& context)
+void invoke(addon::Invocation_context& context, opencode::Chat_provider& chat)
 {
     const auto& request = context.request();
     try {
@@ -98,6 +99,10 @@ void invoke(addon::Invocation_context& context)
         else
         if (request.capability.capability_id == "session-wake") {
             opencode::handle_wake(context);
+        }
+        else
+        if (request.capability.capability_id == addon::k_session_chat_capability_id) {
+            chat.handle(context);
         }
         else
         if (request.capability.capability_id == "structured-session" && request.operation == "inspect") {
@@ -164,8 +169,10 @@ int main()
         {addon::k_execution_context_capability_id, addon::k_execution_context_version},
         {"interactive-resume", 2}, {"interactive-resume", 3}, {"interactive-resume", 4},
         {"session-wake", 1},
+        {addon::k_session_chat_capability_id, addon::k_session_chat_version},
     };
+    opencode::Chat_provider chat;
     addon::Adapter_runtime runtime(std::move(options));
-    runtime.set_invoke_handler(invoke);
+    runtime.set_invoke_handler([&](auto& context) { invoke(context, chat); });
     return runtime.run();
 }

@@ -357,7 +357,8 @@ std::string literal_config_json(const addon::Json_value& value)
 }
 
 std::string interactive_config(addon::Json_value config, const std::string& instruction,
-    const std::optional<addon::Session_wake_preparation>& wake = std::nullopt)
+    const std::optional<addon::Session_wake_preparation>& wake = std::nullopt,
+    const std::optional<addon::Session_chat_preparation>& chat = std::nullopt)
 {
     auto instructions = config.find("instructions") ? *config.find("instructions") : addon::Json_value::array();
     instructions.push_back(addon::Json_value(instruction));
@@ -371,9 +372,10 @@ std::string interactive_config(addon::Json_value config, const std::string& inst
         result += literal_config_json(plugin) + ",";
     }
     // The host substitutes a complete JSON string, including Windows escaping.
-    if (wake && wake->available) {
+    const auto* binding = wake && wake->available ? &wake->binding : chat && chat->available ? &chat->binding : nullptr;
+    if (binding) {
         auto options = addon::Json_value::object();
-        options.set("session_wake", wake->binding);
+        options.set(wake && wake->available ? "session_wake" : "session_chat", *binding);
         result += "[{{asset_json:assets/logonomic_opencode_plugin.mjs}}," + literal_config_json(options) + "]]}";
     }
     else {
@@ -402,12 +404,21 @@ addon::Session_wake_preparation prepare_wake(bool verified)
     return result;
 }
 
+void prepare_native_input(addon::Launch_patch& patch, bool verified, bool wake, bool chat)
+{
+    if (!wake && !chat) return;
+    const auto native = prepare_wake(verified);
+    if (wake) patch.session_wake = native;
+    if (chat) patch.session_chat = addon::Session_chat_preparation{native.available, native.binding, native.reason};
+}
+
 bool configure_tui(
     addon::Launch_patch& patch,
     const addon::Json_value& environment,
     const std::vector<std::string>& declared_assets,
     std::string_view title_instruction,
     bool session_wake,
+    bool session_chat,
     addon::Invocation_context& context)
 {
     if (std::find(declared_assets.begin(), declared_assets.end(), k_tui_plugin_asset) == declared_assets.end()) {
@@ -429,12 +440,12 @@ bool configure_tui(
     auto plugins = server.value.find("plugins") ? *server.value.find("plugins") : addon::Json_value::array();
     plugins.push_back(addon::Json_value(path_text(package_root / "assets" / "opencode_tui")));
     server.value.set("plugins", std::move(plugins));
-    if (session_wake) {
-        patch.session_wake = prepare_wake(true);
-    }
-    if (patch.session_wake && patch.session_wake->available) {
+    prepare_native_input(patch, true, session_wake, session_chat);
+    const auto* binding = patch.session_wake && patch.session_wake->available ? &patch.session_wake->binding
+        : patch.session_chat && patch.session_chat->available ? &patch.session_chat->binding : nullptr;
+    if (binding) {
         patch.set.emplace_back("OPENCODE_LOGONOMIC_WAKE_REGISTRATION",
-            literal_config_json(*patch.session_wake->binding.find("registration_file")));
+            literal_config_json(*binding->find("registration_file")));
     }
     else {
         patch.unset.emplace_back("OPENCODE_LOGONOMIC_WAKE_REGISTRATION");
@@ -511,6 +522,13 @@ std::optional<std::vector<std::string>> prepare_initial_prompt(
 
 void bind_conversation_source(addon::Launch_patch& patch, const std::optional<std::string>& source)
 {
+    if (patch.session_chat) {
+        if (source) patch.set.emplace_back(k_chat_source_environment, *source);
+        else {
+            patch.unset.emplace_back(k_chat_source_environment);
+            patch.session_chat = addon::Session_chat_preparation{false, addon::Json_value::object(), "opencode_chat_source_unavailable"};
+        }
+    }
     std::erase_if(patch.set, [](const auto& entry) {
         return environment_name_equal(entry.first, k_export_source_environment);
     });
@@ -592,10 +610,12 @@ void prepare_interactive(addon::Invocation_context& context, std::chrono::steady
                 patch.session_wake = addon::Session_wake_preparation{};
                 patch.session_wake->reason = "opencode_tui_launcher_unavailable";
             }
+            if (request->session_chat) patch.session_chat = addon::Session_chat_preparation{
+                false, addon::Json_value::object(), "opencode_tui_launcher_unavailable"};
         }
         else
         if (!configure_tui(patch, request->launch_environment->effective_environment, request->declared_assets,
-                request->title_instruction, request->session_wake.has_value(), context))
+                request->title_instruction, request->session_wake.has_value(), request->session_chat.has_value(), context))
         {
             return;
         }
@@ -610,15 +630,15 @@ void prepare_interactive(addon::Invocation_context& context, std::chrono::steady
         addon::Launch_patch patch;
         patch.profile_storage = request->profile_storage;
         patch.disposition = addon::Launch_disposition{false, false, false};
-        if (request->session_wake) patch.session_wake = prepare_wake(false);
+        prepare_native_input(patch, false, request->session_wake.has_value(), request->session_chat.has_value());
         finish_interactive(std::move(patch), *request, {}, conversation_source, context);
         return;
     }
     const auto instruction = materialize_instruction(request->profile_storage->root, request->title_instruction);
     addon::Launch_patch patch;
     patch.profile_storage = request->profile_storage;
-    if (request->session_wake) patch.session_wake = prepare_wake(launch.has_value());
-    patch.set.emplace_back(config.environment_name, interactive_config(std::move(config.value), instruction, patch.session_wake));
+    prepare_native_input(patch, launch.has_value(), request->session_wake.has_value(), request->session_chat.has_value());
+    patch.set.emplace_back(config.environment_name, interactive_config(std::move(config.value), instruction, patch.session_wake, patch.session_chat));
     patch.set.emplace_back("OPENCODE_LOGONOMIC_EVENT_RELAY_ENABLED", launch ? "1" : "0");
     patch.disposition = addon::Launch_disposition{true, launch.has_value(), false};
     finish_interactive(std::move(patch), *request, std::move(initial_invocation), conversation_source, context);
@@ -746,7 +766,7 @@ void prepare_resume(addon::Invocation_context& context, std::chrono::steady_cloc
         result.process.stdin_behavior = addon::Stdin_behavior::INHERIT;
         result.patch.profile_storage = launch.profile_storage;
         if (!configure_tui(result.patch, launch.launch_environment->effective_environment, launch.declared_assets,
-                request->title_instruction, launch.session_wake.has_value(), context))
+                request->title_instruction, launch.session_wake.has_value(), launch.session_chat.has_value(), context))
         {
             return;
         }
@@ -768,8 +788,9 @@ void prepare_resume(addon::Invocation_context& context, std::chrono::steady_cloc
     result.process.argv           = *arguments;
     result.process.stdin_behavior = addon::Stdin_behavior::INHERIT;
     result.patch.profile_storage  = launch.profile_storage;
-    if (launch.session_wake) result.patch.session_wake = prepare_wake(true);
-    result.patch.set.emplace_back(config.environment_name, interactive_config(std::move(config.value), instruction, result.patch.session_wake));
+    prepare_native_input(result.patch, true, launch.session_wake.has_value(), launch.session_chat.has_value());
+    result.patch.set.emplace_back(config.environment_name, interactive_config(std::move(config.value), instruction,
+        result.patch.session_wake, result.patch.session_chat));
     result.patch.set.emplace_back("OPENCODE_LOGONOMIC_EVENT_RELAY_ENABLED", "1");
     // The managed plugin reports this session as resumed once the resumed
     // OpenCode has it in its own store.

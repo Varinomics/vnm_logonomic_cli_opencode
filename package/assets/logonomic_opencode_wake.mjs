@@ -11,7 +11,8 @@ export async function create_session_wake(client, registration_file) {
   let unknown_blocker_lost = false
 
   function record() {
-    return { status: "unknown", completed: false, blocked: new Set(), generation: 0, incomplete: unknown_blocker_lost }
+    return { status: "unknown", completed: false, blocked: new Set(), generation: 0,
+      incomplete: unknown_blocker_lost, revert: "null" }
   }
 
   function admit_root(id) {
@@ -64,6 +65,34 @@ export async function create_session_wake(client, registration_file) {
 
   const bridge = await create_wake_bridge({
     inspect: readiness,
+    chat_inspect(session_id) {
+      return sessions.has(session_id) && (!selected || session_id === selected)
+        ? { available: true } : unavailable("provider_session_unavailable")
+    },
+    async chat_submit(session_id, text, signal, mark_submitted) {
+      const record = sessions.get(session_id)
+      if (!record?.context || record.incomplete || (selected && selected !== session_id)) return {
+        disposition: "unavailable", reason: "provider_turn_context_unavailable",
+      }
+      const generation = record.generation
+      const [session, status] = await Promise.all([
+        client.session.get({ path: { id: session_id }, signal, throwOnError: true }),
+        client.session.status({ signal, throwOnError: true }),
+      ])
+      if (session.error || session.data?.id !== session_id || session.data.parentID || status.error || !status.data) return {
+        disposition: "unavailable", reason: "provider_session_unavailable",
+      }
+      if (record.generation !== generation || record.blocked.size ||
+          (status.data[session_id]?.type ?? "idle") !== "idle") return {
+        disposition: "rejected", reason: "provider_state_changed",
+      }
+      // The public user-prompt API preserves the native editor draft. Unlike a
+      // mailbox wake, an explicit human prompt may continue an interrupted turn.
+      mark_submitted()
+      const result = await client.session.promptAsync({ path: { id: session_id },
+        body: { ...record.context, parts: [{ type: "text", text }] }, signal, throwOnError: true })
+      return { disposition: result.error ? "uncertain" : "accepted" }
+    },
     async notify(session_id, instruction, signal, mark_submitted) {
       const record = sessions.get(session_id)
       const generation = record.generation
@@ -129,8 +158,12 @@ export async function create_session_wake(client, registration_file) {
     },
     event(event) {
       const properties = event?.properties
-      const session_id = properties?.sessionID ?? properties?.info?.sessionID ?? properties?.info?.id
+      const session_id = properties?.sessionID ?? properties?.info?.sessionID ?? properties?.part?.sessionID ?? properties?.info?.id
       if (!identity(session_id)) return
+      if (["message.updated", "message.removed", "message.part.updated", "message.part.removed"].includes(event.type)) {
+        const id = properties.info?.id ?? properties.part?.messageID ?? properties.messageID
+        if (identity(id)) bridge.changed(session_id, { ids: [id], reset: false })
+      }
       const session_fact = event.type === "session.created" || event.type === "session.updated"
       if (event.type === "session.deleted" || (session_fact && properties.info?.parentID)) {
         bridge.revoke(session_id)
@@ -141,6 +174,14 @@ export async function create_session_wake(client, registration_file) {
       }
       if (session_fact && properties.info?.id === session_id) {
         admit_root(session_id)
+        // Native Updated carries the complete merged Info. clearRevert emits
+        // undefined, which JSON transport omits; absence therefore means clear.
+        const record = sessions.get(session_id)
+        const revert = JSON.stringify(properties.info.revert ?? null)
+        if (record && record.revert !== revert) {
+          record.revert = revert
+          bridge.changed(session_id, { ids: [], reset: true })
+        }
         return
       }
       const asked = event.type === "permission.asked" || event.type === "question.asked"

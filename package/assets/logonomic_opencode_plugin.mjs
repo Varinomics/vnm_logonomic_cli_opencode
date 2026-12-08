@@ -500,7 +500,7 @@ const createChangesInvocation = (
 
 export const Logonomic = async ({ client }, options = {}) => {
   const session_wake = process.env.OPENCODE_LOGONOMIC_EVENT_RELAY_ENABLED === "1"
-    ? await create_session_wake(client, options.session_wake?.registration_file)
+    ? await create_session_wake(client, (options.session_wake ?? options.session_chat)?.registration_file)
     : undefined
   const managedDeliveryTimeoutMilliseconds =
     "47000"

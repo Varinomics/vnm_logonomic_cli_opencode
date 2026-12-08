@@ -318,6 +318,26 @@ export async function create_tui_integration(context) {
   }
 
   const stop_events = data.listen(({ details: event }) => {
+    // These native events mutate persisted conversation records. Ephemeral
+    // token deltas do not trigger database rereads; their durable value boundary
+    // carries the complete text. Native branch events explicitly request reset.
+    const changed_session = event?.data?.sessionID
+    const content_event = /^session\.(text|reasoning|tool|step|shell|compaction)\./.test(event?.type ?? "") &&
+      !event.type.endsWith(".delta") || ["session.inbox.delivered", "session.inbox.cancelled",
+        "session.message.content.updated", "session.instructions.updated", "session.synthetic",
+        "session.skill.activated", "session.agent.selected", "session.model.selected", "session.moved",
+        "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"].includes(event?.type)
+    if (wake_identity(changed_session) && (content_event || event.type.startsWith("session.revert."))) {
+      const ids = new Set([event.data.assistantMessageID, event.data.messageID, event.data.inboxID].filter(wake_identity))
+      if (event.type.startsWith("session.shell.") || event.type.startsWith("session.compaction.")) {
+        const rows = data.session.message?.list?.(changed_session) ?? []
+        for (const row of rows) {
+          if ((event.type.startsWith("session.shell.") && row.type === "shell" && row.shellID === event.data.shell?.id) ||
+              (event.type.startsWith("session.compaction.") && row.type === "compaction")) ids.add(row.id)
+        }
+      }
+      bridge?.changed(changed_session, { ids: [...ids], reset: event.type.startsWith("session.revert.") })
+    }
     if (disposed) return
     select()
     const value = event.data
@@ -449,6 +469,30 @@ export async function create_tui_integration(context) {
   } catch {}
   bridge = await create_wake_bridge({
     inspect: readiness,
+    chat_inspect(session_id) {
+      return !disposed && visible && selected === session_id && root_session(data.session.get(session_id), session_id) &&
+        typeof client.session.prompt === "function"
+        ? { available: true } : wake_unavailable("provider_session_unavailable")
+    },
+    async chat_submit(session_id, text, signal, mark_submitted) {
+      const observed_generation = generation
+      const [session, permissions, forms] = await Promise.all([
+        client.session.get({ sessionID: session_id }, { signal }),
+        client.permission.list({ sessionID: session_id }, { signal }),
+        client.session.form.list({ sessionID: session_id }, { signal }),
+      ])
+      if (!root_session(session, session_id) || selected !== session_id || !visible ||
+          generation !== observed_generation || !Array.isArray(permissions) || !Array.isArray(forms)) return {
+        disposition: "unavailable", reason: "provider_session_unavailable",
+      }
+      if (permissions.length || forms.length) return { disposition: "rejected", reason: "provider_awaiting_input" }
+      // This is the native user inbox operation, distinct from synthetic wake.
+      // Queue delivery preserves the current execution and the terminal draft.
+      mark_submitted()
+      const accepted = await client.session.prompt({ sessionID: session_id, text, delivery: "queue", resume: true }, { signal })
+      return { disposition: accepted?.sessionID === session_id && accepted.type === "user" &&
+        wake_identity(accepted.id) ? "accepted" : "uncertain" }
+    },
     async notify(session_id, instruction, signal, mark_submitted) {
       const observed_generation = generation
       const [session, active, permissions, forms, pending] = await Promise.all([

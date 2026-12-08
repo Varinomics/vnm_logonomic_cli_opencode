@@ -400,13 +400,13 @@ bool system_message(Message& message, const Json& row, std::string_view type)
 
 } // namespace
 
-bool append_tui_message(
+bool decode_tui_message(
     const Json&                 row,
-    addon::Conversation_writer& writer,
+    addon::Conversation_message& message,
     addon::Contract_failure*    failure)
 {
     const auto type = json::text(row, "type");
-    Message message;
+    message = {};
     const bool rendered = type == "user" ? user(message, row)
         : type == "assistant" ? assistant(message, row)
         : type == "shell" ? shell(message, row)
@@ -416,7 +416,13 @@ bool append_tui_message(
         *failure = {"conversation_content_unavailable", "An OpenCode message contains unsupported content."};
         return false;
     }
-    return writer.append(message, failure);
+    return true;
+}
+
+bool append_tui_message(const Json& row, addon::Conversation_writer& writer, addon::Contract_failure* failure)
+{
+    addon::Conversation_message message;
+    return decode_tui_message(row, message, failure) && writer.append(message, failure);
 }
 
 } // namespace opencode

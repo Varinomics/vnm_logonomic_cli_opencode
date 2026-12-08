@@ -315,6 +315,48 @@ void family_and_identity(const fs::path& root)
         "A missing projected identity must not fall back to another family or another session.");
 }
 
+void live_projection(const fs::path& root)
+{
+    Database database(root / "live-projected.db");
+    const std::string session = "ses_liveprojection";
+    database.session(session, true);
+    database.tui_message("msg_question", session, 10, "user", user("Initial **Markdown**"));
+    database.tui_message("msg_answer", session, 20, "assistant", assistant("First answer"));
+    opencode::Live_conversation live("v2|" + addon::path_to_utf8(database.path()), session);
+    addon::Contract_failure failure;
+    require(live.refresh(true, {}, {}, &failure), "live native initial capture: " + failure.reason_code);
+    auto messages = live.messages();
+    require(messages.size() == 2 && messages[0].first == "msg_question" && messages[1].first == "msg_answer" &&
+        messages[1].second.content.front().text == "First answer", "live snapshot must retain native order and IDs");
+
+    // A native event identifies an already-persisted mutable message. Only it
+    // and newer sequence rows are read; known earlier messages stay retained.
+    database.tui_message("msg_answer", session, 20, "assistant", assistant("First answer extended"));
+    database.tui_message("msg_next", session, 30, "user", user("Next turn"));
+    require(live.refresh(false, {"msg_answer"}, {}, &failure), "native affected-row update failed");
+    messages = live.messages();
+    require(messages.size() == 3 && messages[1].first == "msg_answer" &&
+        messages[1].second.content.front().text == "First answer extended" && messages[2].first == "msg_next",
+        "live native updates must replace an existing ID and append new sequence rows once");
+
+    database.session(session, true, json(R"({"messageID":"msg_next"})"));
+    require(live.refresh(true, {}, {}, &failure) && live.messages().size() == 2,
+        "staged revert must remove the selected native suffix");
+    require(live.refresh(false, {"msg_next"}, {}, &failure) && live.messages().size() == 2,
+        "an event for a hidden native message cannot resurrect a reverted suffix");
+    database.session(session, true);
+    require(live.refresh(true, {}, {}, &failure) && live.messages().size() == 3,
+        "cleared revert must restore the retained native suffix");
+
+    database.execute("DELETE FROM session_message WHERE id = 'msg_answer'");
+    require(live.refresh(false, {"msg_answer"}, {}, &failure), "native deletion update failed");
+    messages = live.messages();
+    require(messages.size() == 2 && messages[0].first == "msg_question" && messages[1].first == "msg_next",
+        "an exact native deletion cannot leave a stale live message");
+    require(!live.refresh(false, {}, [] { return true; }, &failure),
+        "cancelled native acquisition must not publish a new snapshot");
+}
+
 } // namespace
 
 bool tui_conversation_tests(const fs::path& root)
@@ -323,6 +365,7 @@ bool tui_conversation_tests(const fs::path& root)
     fork_and_revert(root);
     inflight_and_failures(root);
     family_and_identity(root);
+    live_projection(root);
     return true;
 }
 

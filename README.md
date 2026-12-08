@@ -83,6 +83,12 @@ directory or interface or leave out plugins, cannot resume.
 selection, saved-content inspection, default-directory observations and the
 generation 1 idle-selection limitation.
 
+The independent `session-chat@1` capability supplies native conversation changes
+and explicit human input to Logonomic's Markdown chat surface. The add-on owns
+its persistent native event subscription, SQLite projection and same-session
+user-prompt API. See [live session chat](docs/session_chat.md) for generation
+differences, input admission, capacity bounds and qualification limits.
+
 The optional `session-wake@1` capability wakes an idle existing interactive
 session through its managed plugin's own native SDK client. A private, launch-owned
 loopback bridge binds delivery to that live plugin instance, native session, and
