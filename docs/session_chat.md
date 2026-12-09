@@ -1,66 +1,119 @@
-# Live session chat
+# Native rich session chat
 
-`session-chat@1` is independently offered and prepared for the verified original
-interactive launch. Its private binding selects that native plugin instance and
-its frozen database family/path through `VNM_OPENCODE_CHAT_SOURCE`. Export and
-mailbox wake remain separate contracts. A native root ID and activation must be
-known before opening; no terminal text or recently modified session is used to
-guess them. Generation 1 retains its documented idle-picker limitation.
+`session-chat@2` is prepared for the original interactive launch and lists live
+native candidates for explicit selection. A persistent authenticated connection
+captures the plugin instance, host correlation and selected conversation. Moving
+the terminal to another root or hiding its page does not retarget that connection.
+Native source loss, deletion, reconnect generations, plugin disposal and EOF
+retire the affected authority. Reopening requires a fresh explicit selection.
+The original plugin generation retains its documented idle-picker limitation.
 
-Open establishes an authenticated persistent `chat-watch` connection before its
-initial SQLite snapshot. Native content events carry affected message IDs or an
-explicit branch reset. Events racing the initial capture remain buffered. EOF,
-native selection changes, session deletion and plugin disposal release that
-observation. There is no transcript poll, generic lifecycle-triggered export,
-repeated read timeout or timer-based recovery. Unsupported/overflowed native
-event transport invalidates the subscription for explicit resynchronization.
+The C++ adapter uses the SDK's finite native client/decoder. The provider owns
+native clients, projection, forms and app authority in
+`logonomic_opencode_chat.mjs`, wired through the original server plugin and current
+TUI integration. The old SQLite live-chat projection and `chat-watch` route are
+removed. Finite export still uses its separate SQLite/native-history contract.
 
-The retained reader normalizes both native SQLite families using the same
-message decoders as finite export. It reads new ordered rows and exact affected
-messages only after real events. Staged/cleared reverts rebuild the selected
-prefix; message deletion removes its record. The generation 1 Updated event is
-a complete native Info snapshot, so an omitted `revert` after serialization
-means a cleared branch. Title/status-only changes with an unchanged branch do
-not trigger transcript acquisition. Generation 2 observes durable text,
-reasoning, tool and other persisted message events; ephemeral token deltas do
-not claim SQL persistence or trigger transcript reads.
+## Native content by generation
 
-Human input is distinct from synthetic mailbox notifications:
+| Runtime integration | Source and history coverage | Human input |
+| --- | --- | --- |
+| Original `opencode-ai` server plugin | Its actually injected original SDK supplies one bounded `session.messages(limit: 200)` snapshot. Full native message/part events then update by native IDs; an unknown delta prefix explicitly invalidates the source. Complete native SessionUpdated info controls revert/clear filtering. | `session.promptAsync` preserves the previously observed native agent/model/variant and typed text/file parts. Live get/status and outstanding requests are checked before dispatch. |
+| Current `@opencode/cli` TUI | The native `data.session.message` loaded window and existing reactive selection effect supply content and hydration. `data.listen` runs after native store updates. There is no second history reader or sampling timer. | `session.prompt` adds a native User inbox item for the captured conversation, with `delivery: "queue"` and `resume: true`. Native queue rules own execution. |
 
-| Native generation | Human submission |
+Both advertise `retained_window`, not complete historical coverage. Ordered
+Markdown/Mermaid, reasoning, tools and structured results preserve native message
+and block identities. The original SDK's human message ID and assistant parent
+ID group a turn; the current TUI rows expose no turn ID and leave that field
+empty. Large structured values and inline media
+become opaque resources. A provider URI is never interpreted as a host path.
+Media whose bytes are absent from the native loaded window remain explicitly
+unavailable. Host-selected input files are read once with an aggregate 8 MiB bound
+and sent as native data URIs. A remote native server cannot reinterpret a host
+selection as a different file on its own machine.
+
+Accepted input means native admission was acknowledged. It does not mean the
+model finished. A post-dispatch lost or malformed receipt is uncertain and cannot
+trigger automatic replay. Native results survive a later view close or resource
+generation change; result-resource failure cannot turn a confirmed native action
+into a supposedly undispatched operation.
+
+## Typed native interactions
+
+The current TUI integration snapshots root/child-family permissions and forms
+from the native store. Terminal responses, cancellation and withdrawal remove
+the rich request. Reintroduced requests advance revision; old responses cannot
+revive an earlier callback.
+
+| Rich shape | Native route |
 | --- | --- |
-| `opencode-ai` hooks | `session.promptAsync` for the exact root, retaining the observed agent/model/variant. A prior native user turn must have supplied that context. Busy execution or an approval blocker rejects without dispatch; an interrupted idle session can accept explicit human input. |
-| `@opencode/cli` TUI | `session.prompt` adds a native User inbox item with `delivery: "queue"` and `resume: true`. It retains the current selected root and native model state, and rechecks permissions/forms before dispatch. |
+| Approval `data.decisions` and response `{decision: "once" | "always" | "reject"}` | `permission.reply({sessionID,requestID,decision})`; “always” is offered only when the native request has save rules. Cancel selects rejection. |
+| Form `data.schema`, `ui_schema`, `initial_value`; response is the typed object | `session.form.reply({sessionID,formID,answer})`; cancellation uses `session.form.cancel`. |
+| External form field | A separate URL row plus an explicit required boolean acknowledgment in the native form. Opening a URL never completes the acknowledgment. |
 
-Both paths leave native editor text untouched. Accepted means the native API
-acknowledged admission, not that the model finished. A lost reply after dispatch
-is uncertain; SDK and native receipt ownership prevent automatic replay.
-Accepted/uncertain receipts survive temporary readiness changes. Conflicting
-human text under an already-admitted message ID is rejected.
+Boolean, integer, number, string and multiselect values remain JSON values.
+Conditional visibility uses per-field `ui_schema.when` for simple equalities and
+`visibility_schema` with JSON Schema `required`, `contains`, `not` and `allOf` for
+other native conditions. An unanswered reference does not satisfy equality or
+inequality. Inactive fields are excluded from the submitted form; native
+validation remains authoritative. Definite native stale/invalid-answer errors
+are rejected, while transport ambiguity remains uncertain.
 
-The SDK bounds normalized state to 8MiB/16384 records, encoded pages to 96KiB and
-16 changes, and admitted IDs to 1024 per stream. The native bridge has a separate
-human ledger with the same 1024-ID bound, scoped to exact native session,
-activation and watched stream. At capacity, new input is refused without
-dispatch and existing receipts remain valid. Closing the watch fences further
-admission; an already-dispatched operation keeps its final or uncertain outcome
-through settlement, then its ledger can be released. Reopening under a fresh
-stream identity provides fresh capacity in the original process without replaying
-earlier input. The existing 256-entry mailbox receipt table keeps its independent
-plugin lifetime and capacity. Native event handoff is bounded; socket
-backpressure closes that observer instead of growing an unbounded queue.
-Native plugin/session correlation limits remain explicit.
+The original injected SDK has `postSessionIdPermissionsPermissionId`, whose true
+response acknowledges a processed permission. It does not expose the newer
+question, form or Apps methods. Observed older questions are visible with a
+precise unavailable response reason. The integration does not instantiate a
+different SDK client using guessed credentials.
 
-`opencode_chat_native_tests` exercises the actual packaged bridge and both native
-integration modules with fixture public clients: exact-session push, EOF release,
-native human admission, approval guards, uncertainty, invalid frames and disposal.
-`opencode_conversation_tests` checks retained SQLite append/update/delete and
-staged/cleared branch behavior. These gates do not establish a live installed CLI
-or every platform. Token display advances at actual native persistence/events.
+## Interactive MCP Apps
 
-Native source references:
+Widgets are available only when the existing native `mcp_apps` flag is enabled
+and the injected client exposes `experimental.mcp.app.resource` and `.call`.
+This add-on does not enable experimental configuration. The originating completed
+tool's `metadata.mcpApp` binds server, original tool and resource URI. Native
+location-switched rows reconstruct the tool's original location; the current
+terminal location cannot replace it.
 
-- [Generation 2 public prompt input](https://github.com/anomalyco/opencode/blob/68bc26b7da1990ce10ffecfbc1e09eb13aa5d824/packages/client/src/effect/api/api.ts)
-- [Generation 2 event schemas](https://github.com/anomalyco/opencode/blob/68bc26b7da1990ce10ffecfbc1e09eb13aa5d824/packages/schema/src/session-event.ts)
-- [Generation 2 SQLite projector](https://github.com/anomalyco/opencode/blob/68bc26b7da1990ce10ffecfbc1e09eb13aa5d824/packages/core/src/session/projector.ts)
-- [Generation 1 complete session updates](https://github.com/anomalyco/opencode/blob/51ef4be1d3c122f18fefb510dca8d778571f4f18/packages/opencode/src/session/session.ts)
+The original native resource supplies HTML, metadata, CSP and permissions. Its
+descriptor contains completed `tool_input`, original `tool_result`, declared
+`action_names` and capability flags. The standard `tools/call` and
+`resources/read` widget routes carry only typed tool arguments or a resource URI.
+The provider supplies the captured server/location/session. The native API owns
+catalog visibility and permission enforcement. Browser-provided server/account
+metadata never chooses authority.
+
+Every action checks the current displayed block, widget identity, tool call,
+resource ID/version and generation. Origin replacement, relevant native MCP
+changes or resource reset revokes old frames. Native resource reads are bounded;
+the initial HTML and large results use opaque host resource references. The host
+renders supported apps through its official MCP Apps SDK bridge and sandbox.
+
+## Bounds, package and qualification
+
+Managed assets include `logonomic_opencode_chat.mjs` alongside the existing
+bridge/wake/TUI modules; package capability is `session-chat@2`. Records retain at
+most 8 MiB / 16384 blocks and 128 pending requests. Resources are capped at 256 /
+64 MiB, with 32 KiB reads. The authenticated transport allows 128 views, 4096 used
+view identities and 1024 operation IDs per view. At most 32 operations per view
+can be pending. Private frames and queued writes are capped at 16 MiB. Capacity
+failure is explicit; no admitted operation ID is evicted to make room for a retry.
+
+`opencode_chat_native_tests` imports the packaged production bridge and both
+integration modules with deterministic native client/store implementations. It
+checks finite original-SDK acquisition, deltas and revert/clear, exact typed
+permission/form calls, native app origin and resource calls, immutable selection,
+stale requests/resources, receipt uncertainty and close after native dispatch.
+These are native-protocol fixtures, not execution of an installed stock OpenCode
+TUI or a real MCP server. Stock runtime checks and actual remote app actions are
+separate qualification evidence.
+
+Source oracles:
+
+- [Current native source](https://github.com/anomalyco/opencode/tree/892e12f6e42e1c1f9c4471c7363eb1da590d1c5b):
+  generated client `SessionPromptInput`, form/permission reply types,
+  `ExperimentalMcpAppResourceInput` / `ExperimentalMcpAppCallInput`, the native
+  TUI data layer, form service and MCP tool/app view implementation.
+- [Original injected SDK and plugin source](https://github.com/anomalyco/opencode/tree/v1.18.11/packages):
+  `@opencode-ai/plugin` injection, original `@opencode-ai/sdk` client,
+  `Permission` reply handling and session revert filtering. The newer sibling
+  SDK is not the injected original client.

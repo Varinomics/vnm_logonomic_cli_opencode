@@ -522,13 +522,6 @@ std::optional<std::vector<std::string>> prepare_initial_prompt(
 
 void bind_conversation_source(addon::Launch_patch& patch, const std::optional<std::string>& source)
 {
-    if (patch.session_chat) {
-        if (source) patch.set.emplace_back(k_chat_source_environment, *source);
-        else {
-            patch.unset.emplace_back(k_chat_source_environment);
-            patch.session_chat = addon::Session_chat_preparation{false, addon::Json_value::object(), "opencode_chat_source_unavailable"};
-        }
-    }
     std::erase_if(patch.set, [](const auto& entry) {
         return environment_name_equal(entry.first, k_export_source_environment);
     });

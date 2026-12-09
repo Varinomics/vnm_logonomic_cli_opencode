@@ -1,458 +1,267 @@
 import assert from "node:assert/strict"
 import { once } from "node:events"
-import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { connect } from "node:net"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { createInterface } from "node:readline"
 import { pathToFileURL } from "node:url"
 
-const bridge_path = process.argv[2] ?? "package/assets/logonomic_opencode_bridge.mjs"
-const wake_path = process.argv[3] ?? "package/assets/logonomic_opencode_wake.mjs"
-const tui_path = process.argv[4] ?? "package/assets/logonomic_opencode_tui.mjs"
-const { create_wake_bridge } = await import(pathToFileURL(resolve(bridge_path)))
-const { create_session_wake } = await import(pathToFileURL(resolve(wake_path)))
-const { create_tui_integration } = await import(pathToFileURL(resolve(tui_path)))
-const root = await mkdtemp(join(tmpdir(), "opencode-chat-"))
+const { create_session_wake } = await import(pathToFileURL(resolve(process.argv[3] ?? "package/assets/logonomic_opencode_wake.mjs")))
+const { create_tui_integration } = await import(pathToFileURL(resolve(process.argv[4] ?? "package/assets/logonomic_opencode_tui.mjs")))
+const root = await mkdtemp(join(tmpdir(), "opencode-native-chat-"))
+const id = number => number.toString(16).padStart(32, "0")
 const nonce = "d".repeat(32)
-const default_stream = "c".repeat(32)
-const message_id = (number) => number.toString(16).padStart(32, "0")
-
-async function bounded(promise, label) {
-  let deadline
-  try {
-    return await Promise.race([promise, new Promise((_, reject) => {
-      deadline = setTimeout(() => reject(new Error(`${label} did not complete`)), 3000)
-    })])
-  } finally { clearTimeout(deadline) }
+const defer = () => { let resolve; const promise = new Promise(done => { resolve = done }); return { promise, resolve } }
+async function bounded(promise, message) {
+  let timer
+  try { return await Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(message)), 3000) })]) }
+  finally { clearTimeout(timer) }
 }
-
-async function open(binding, request) {
+async function open(binding, operation, payload) {
   const socket = connect(binding.port, "127.0.0.1")
-  const reader = createInterface({ input: socket, crlfDelay: Infinity })
-  const lines = reader[Symbol.asyncIterator]()
+  const reader = createInterface({ input: socket, crlfDelay: Infinity }), lines = reader[Symbol.asyncIterator]()
   socket.on("error", () => {})
-  await bounded(once(socket, "connect"), "native connection")
-  socket.write(`${JSON.stringify({ ...binding, provider_session_id: "ses_primary",
-    transition_nonce: nonce, stream_id: default_stream, ...request })}\n`)
+  await bounded(once(socket, "connect"), "native endpoint did not connect")
+  socket.write(JSON.stringify({ version: 2, ...binding, provider_session_id: "ses_primary", transition_nonce: nonce, operation, payload }) + "\n")
   return {
     socket,
-    async next() {
-      const line = await bounded(lines.next(), "native response")
-      assert.equal(line.done, false, "native connection closed before its response")
-      return JSON.parse(line.value)
-    },
-    async close() {
-      if (socket.closed) return
-      const closed = once(socket, "close")
-      socket.end()
-      await bounded(closed, "native EOF release")
-      reader.close()
+    async next() { const value = await bounded(lines.next(), "native event did not arrive"); assert.equal(value.done, false); return JSON.parse(value.value) },
+    async close() { if (socket.closed) return; const closed = once(socket, "close"); socket.end(); await bounded(closed, "native view did not close"); reader.close() },
+  }
+}
+async function send(binding, operation, payload) {
+  const request = await open(binding, operation, payload)
+  try { return await request.next() } finally { await request.close() }
+}
+function projection(connection) {
+  const records = new Map(), requests = new Map(), resources = new Map()
+  let state, sequence = 0
+  return {
+    records, requests, resources,
+    get state() { return state },
+    async until(condition) {
+      for (let count = 0; count < 30; ++count) {
+        const event = await connection.next()
+        assert.equal(event.sequence, ++sequence, "provider event order is contiguous")
+        if (event.reset) { records.clear(); requests.clear(); resources.clear() }
+        for (const resource of event.resources ?? []) resources.set(resource.id, resource)
+        for (const change of event.changes) {
+          if (change.kind === "upsert") records.set(change.record.id, change.record)
+          if (change.kind === "append_text") { records.get(change.id).text += change.text; records.get(change.id).revision = change.revision }
+          if (change.kind === "remove") records.delete(change.id)
+          if (change.kind === "request_upsert") requests.set(change.request.id, change.request)
+          if (change.kind === "request_remove") requests.delete(change.id)
+        }
+        if (event.state) state = event.state
+        if (condition({ records, requests, resources, state, event })) return event
+      }
+      assert.fail("native condition did not settle within the finite event budget")
     },
   }
 }
 
-async function send(binding, request) {
-  const connection = await open(binding, request)
-  try { return await connection.next() }
-  finally { await connection.close() }
-}
-
-async function rejected_frame(binding, value) {
-  const socket = connect(binding.port, "127.0.0.1")
-  const chunks = []
-  socket.on("error", () => {})
-  socket.on("data", (chunk) => chunks.push(chunk))
-  const closed = new Promise((resolve) => socket.once("close", resolve))
-  try {
-    await bounded(once(socket, "connect"), "invalid-frame connection")
-    socket.write(`${JSON.stringify(value)}\n`)
-    await bounded(closed, "invalid-frame release")
-    assert.equal(Buffer.concat(chunks).length, 0, "invalid native frames cannot enter the bridge contract")
-  } finally { socket.destroy() }
-}
-
-async function bridge_contract() {
-  const calls = []
-  let input_available = true
-  let inspect_throws = false
-  const registration = join(root, "bridge.json")
-  const bridge = await create_wake_bridge({
-    inspect: () => ({ available: true }),
-    chat_inspect: (id) => {
-      if (inspect_throws) throw new Error("native readiness failed")
-      return input_available && ["ses_primary", "ses_other"].includes(id)
-        ? { available: true } : { available: false, reason: "provider_session_unavailable" }
-    },
-    async notify(id, text, signal, mark_submitted) {
-      mark_submitted()
-      calls.push({ kind: "wake", id, text })
-      return { disposition: "accepted" }
-    },
-    async chat_submit(id, text, signal, mark_submitted) {
-      if (text === "reject before dispatch") return { disposition: "rejected", reason: "native_draft_present" }
-      mark_submitted()
-      calls.push({ kind: "chat", id, text })
-      if (text === "acceptance lost") throw new Error("native reply lost after dispatch")
-      return { disposition: "accepted" }
-    },
-  }, registration)
-  assert(bridge)
-  const binding = JSON.parse(await readFile(registration, "utf8"))
-  const watches = []
-  try {
-    for (const invalid of [null, [], 42, true, "chat-watch"]) await rejected_frame(binding, invalid)
-    inspect_throws = true
-    await rejected_frame(binding, { ...binding, operation: "chat-watch",
-      provider_session_id: "ses_primary", transition_nonce: nonce, stream_id: default_stream })
-    inspect_throws = false
-    const watch = await open(binding, { operation: "chat-watch", stream_id: message_id(100) })
-    watches.push(watch)
-    assert.deepEqual(await watch.next(), { watching: true })
-    bridge.changed("ses_other", { ids: ["wrong-session"], reset: false })
-    bridge.changed("ses_primary", { ids: ["assistant-message"], reset: false })
-    assert.deepEqual(await watch.next(), { ids: ["assistant-message"], reset: false },
-      "the native push must belong to the exact watched conversation")
-
-    // The connection's EOF owns release. Fill the bounded native socket table,
-    // close one watch, and prove that its slot immediately admits a successor.
-    for (let index = 1; index < 8; ++index) {
-      const next = await open(binding, { operation: "chat-watch", stream_id: message_id(100 + index) })
-      watches.push(next)
-      assert.deepEqual(await next.next(), { watching: true })
-    }
-    await watches.shift().close()
-    const successor = await open(binding, { operation: "chat-watch", stream_id: message_id(108) })
-    watches.push(successor)
-    assert.deepEqual(await successor.next(), { watching: true }, "EOF must release the observation slot")
-    await Promise.all(watches.splice(0).map((value) => value.close()))
-    const input_watch = await open(binding, { operation: "chat-watch" })
-    watches.push(input_watch)
-    assert.deepEqual(await input_watch.next(), { watching: true })
-
-    const accepted_request = { operation: "chat-submit", message_id: message_id(1), text: "Human markdown **prompt**" }
-    const accepted = await send(binding, accepted_request)
-    assert.equal(accepted.disposition, "accepted")
-    assert.deepEqual(await send(binding, accepted_request), accepted)
-    assert.equal(calls.length, 1, "a repeated accepted message cannot dispatch twice")
-    assert.equal(calls[0].kind, "chat", "human chat must use native user submission")
-    assert.equal(calls[0].id, "ses_primary")
-    assert.deepEqual(await send(binding, { ...accepted_request, text: "Different prompt" }), {
-      disposition: "rejected", reason: "session_chat_message_conflict",
-    }, "one native message identity cannot be reused for different text")
-    assert.equal(calls.length, 1)
-    input_available = false
-    assert.deepEqual(await send(binding, accepted_request), accepted,
-      "the original accepted receipt survives a later native readiness change")
-    input_available = true
-
-    const rejected = await send(binding, { operation: "chat-submit", message_id: message_id(2), text: "reject before dispatch" })
-    assert.deepEqual(rejected, { disposition: "rejected", reason: "native_draft_present" })
-    assert.equal(calls.length, 1, "rejection leaves the native input untouched")
-    const uncertain_request = { operation: "chat-submit", message_id: message_id(3), text: "acceptance lost" }
-    const uncertain = await send(binding, uncertain_request)
-    assert.equal(uncertain.disposition, "uncertain")
-    assert.deepEqual(await send(binding, uncertain_request), uncertain)
-    assert.equal(calls.length, 2, "a lost acceptance must never trigger automatic replay")
-
-    const notified = await send(binding, { operation: "notify", notification_id: message_id(1), instruction: "Read the mailbox" })
-    assert.equal(notified.disposition, "accepted")
-    assert.equal(calls.length, 3)
-    assert.equal(calls[2].kind, "wake", "wake and human input have separate receipt identities")
-    assert.notEqual(notified.receipt, accepted.receipt)
-    assert.equal((await send(binding, { ...accepted_request, token: "0".repeat(64) })).error, "invalid_binding")
-    assert.equal((await send(binding, { ...accepted_request, provider_session_id: "ses_absent" })).disposition, "unavailable")
-
-    const revoked = await open(binding, { operation: "chat-watch" })
-    watches.push(revoked)
-    assert.deepEqual(await revoked.next(), { watching: true })
-    const closed = once(revoked.socket, "close")
-    bridge.revoke("ses_primary")
-    await bounded(closed, "native correlation revocation")
-    assert.equal((await send(binding, { ...accepted_request, message_id: message_id(4) })).disposition, "unavailable")
-    assert.equal(calls.length, 3, "revoked native correlation cannot accept a new message")
-  } finally {
-    for (const watch of watches) watch.socket.destroy()
-    await bounded(bridge.dispose(), "native bridge disposal")
-  }
-}
-
-async function public_user_prompt_contract() {
-  const prompts = []
-  let fail_after_dispatch = false
-  const registration = join(root, "user-prompt.json")
+async function legacy_contract() {
+  let snapshots = 0, current_revert, fail_prompt = false
+  const prompts = [], decisions = []
+  const native_rows = [{ info: { id: "msg_10", role: "assistant", parentID: "user_01", sessionID: "ses_primary", time: { created: 1 } },
+    parts: [{ id: "part_1", type: "text", text: "Native **prefix**", sessionID: "ses_primary", messageID: "msg_10" },
+      { id: "part_2", type: "reasoning", text: "A separate thought", sessionID: "ses_primary", messageID: "msg_10" }] }]
   const client = { session: {
-    get: async ({ path }) => ({ data: { id: path.id } }),
+    messages: async () => { ++snapshots; return { data: structuredClone(native_rows) } },
+    get: async ({ path }) => ({ data: { id: path.id, ...(current_revert ? { revert: current_revert } : {}) } }),
     status: async () => ({ data: {} }),
-    promptAsync: async (request) => {
-      prompts.push(request)
-      if (fail_after_dispatch) throw new Error("acceptance reply lost")
-      return {}
-    },
-  } }
-  const native = await create_session_wake(client, registration)
-  assert(native)
+    promptAsync: async request => { prompts.push(request); if (fail_prompt) throw new Error("native ACK lost"); return {} },
+  }, postSessionIdPermissionsPermissionId: async request => { decisions.push(request); return { data: true } } }
+  const registration = join(root, "legacy.json"), native = await create_session_wake(client, registration)
+  const event = (type, properties) => native.event({ type, properties })
   const binding = JSON.parse(await readFile(registration, "utf8"))
   let watch
   try {
-    const event = (type, properties) => native.event({ type, properties })
     event("session.created", { info: { id: "ses_primary" } })
-    native.chat_message({ sessionID: "ses_primary" }, { message: {
-      id: "native-user", agent: "plan", model: { providerID: "test", modelID: "native", variant: "careful" },
-    } })
+    native.chat_message({ sessionID: "ses_primary" }, { message: { id: "user_01", agent: "plan", model: { providerID: "source", modelID: "native", variant: "careful" } } })
     event("session.status", { sessionID: "ses_primary", status: { type: "idle" } })
-    assert.equal((await send(binding, { operation: "inspect" })).reason, "provider_interrupted")
-
-    watch = await open(binding, { operation: "chat-watch" })
-    assert.deepEqual(await watch.next(), { watching: true })
-    event("message.part.updated", { part: { sessionID: "ses_other", messageID: "other-message" } })
-    event("message.part.updated", { part: { sessionID: "ses_primary", messageID: "native-assistant" } })
-    assert.deepEqual(await watch.next(), { ids: ["native-assistant"], reset: false })
-    event("session.updated", { info: { id: "ses_primary", revert: { messageID: "native-assistant" } } })
-    assert.deepEqual(await watch.next(), { ids: [], reset: true })
+    assert.equal((await send(binding, "chat-list", { limit: 32, cursor: "" })).result.candidates[0].id, "ses_primary")
+    watch = await open(binding, "chat-open", { stream_id: id(1), conversation_id: "ses_primary" })
+    assert.equal((await watch.next()).result.conversation_id, "ses_primary")
+    const view = projection(watch)
+    await view.until(({ records }) => records.size === 2)
+    assert.equal(view.state.history_coverage, "retained_window")
+    assert.equal(view.state.features.find(item => item.id === "widgets").available, false,
+      "the injected original SDK cannot advertise its newer sibling's Apps client")
+    // Full Part.Updated establishes the prefix; subsequent native deltas need
+    // no history fetch, export helper or SQLite projection.
+    event("message.part.updated", { part: native_rows[0].parts[0] })
+    event("message.part.delta", { sessionID: "ses_primary", messageID: "msg_10", partID: "part_1", field: "text", delta: " Δ" })
+    await view.until(({ records }) => [...records.values()].some(item => item.text === "Native **prefix** Δ"))
+    assert.equal(snapshots, 1)
+    const approval = { id: "perm_original", sessionID: "ses_primary", title: "Read", type: "read", metadata: {}, time: { created: 1 } }
+    event("permission.updated", approval)
+    await view.until(({ requests }) => requests.size === 1)
+    const pending = [...view.requests.values()][0]
+    const response = { stream_id: id(1), operation_id: id(2), request_id: pending.id, revision: pending.revision, kind: "answer", response: { decision: "once" } }
+    assert.equal((await send(binding, "chat-respond", response)).result.disposition, "accepted")
+    assert.deepEqual(decisions[0].path, { id: "ses_primary", permissionID: approval.id })
+    assert.deepEqual(decisions[0].body, { response: "once" })
+    assert.equal((await send(binding, "chat-respond", response)).result.disposition, "accepted")
+    assert.equal(decisions.length, 1)
+    event("permission.replied", { sessionID: "ses_primary", permissionID: approval.id, response: "once" })
+    await view.until(({ requests }) => requests.size === 0)
+    event("permission.updated", approval)
+    await view.until(({ requests }) => requests.size === 1)
+    assert([...view.requests.values()][0].revision > pending.revision)
+    assert.equal((await send(binding, "chat-respond", { ...response, operation_id: id(3) })).result.disposition, "rejected")
+    event("permission.replied", { sessionID: "ses_primary", permissionID: approval.id, response: "once" })
+    await view.until(({ requests }) => requests.size === 0)
+    const input = { stream_id: id(1), operation_id: id(4), inputs: [{ kind: "text", text: "Keep **typed** input" }] }
+    assert.equal((await send(binding, "chat-submit", input)).result.disposition, "accepted")
+    assert.deepEqual(prompts[0].body, { agent: "plan", model: { providerID: "source", modelID: "native" }, variant: "careful", parts: [{ type: "text", text: input.inputs[0].text }] })
+    fail_prompt = true
+    const lost = { ...input, operation_id: id(5) }
+    assert.equal((await send(binding, "chat-submit", lost)).result.disposition, "uncertain")
+    assert.equal((await send(binding, "chat-submit", lost)).result.disposition, "uncertain")
+    assert.equal(prompts.length, 2, "ACK loss cannot replay native input")
+    current_revert = { messageID: "msg_10", partID: "part_2" }
+    event("session.updated", { info: { id: "ses_primary", revert: current_revert } })
+    await view.until(({ records, event }) => event.reset && records.size === 1)
+    current_revert = undefined
     event("session.updated", { info: { id: "ses_primary" } })
-    assert.deepEqual(await watch.next(), { ids: [], reset: true },
-      "a complete native session snapshot clears revert when the field is omitted")
-
-    const accepted = await send(binding, { operation: "chat-submit", message_id: message_id(10), text: "Please continue\n\n- detail" })
-    assert.equal(accepted.disposition, "accepted", "explicit human input can continue an interrupted native turn")
-    assert.equal(prompts.length, 1)
-    assert.deepEqual(prompts[0].path, { id: "ses_primary" })
-    assert.deepEqual(prompts[0].body, { agent: "plan", model: { providerID: "test", modelID: "native" },
-      variant: "careful", parts: [{ type: "text", text: "Please continue\n\n- detail" }] })
-
-    event("permission.asked", { sessionID: "ses_primary", id: "approval" })
-    const rejected = await send(binding, { operation: "chat-submit", message_id: message_id(11), text: "Blocked prompt" })
-    assert.equal(rejected.disposition, "rejected", "pending native approval must be rechecked at submission")
-    assert.equal(prompts.length, 1)
-    event("permission.replied", { sessionID: "ses_primary", requestID: "approval" })
-    fail_after_dispatch = true
-    const request = { operation: "chat-submit", message_id: message_id(12), text: "One uncertain prompt" }
-    const uncertain = await send(binding, request)
-    assert.equal(uncertain.disposition, "uncertain")
-    assert.deepEqual(await send(binding, request), uncertain)
-    assert.equal(prompts.length, 2, "the public native prompt is not replayed after lost acceptance")
-    const closed = once(watch.socket, "close")
-    event("session.deleted", { info: { id: "ses_primary" } })
-    await bounded(closed, "native session deletion")
-  } finally {
-    watch?.socket.destroy()
-    await bounded(native.dispose(), "native user-prompt disposal")
-  }
+    await view.until(({ records, event }) => event.reset && records.size === 2)
+    assert.equal(snapshots, 1, "native revert/clear operates on held native data")
+    event("message.part.delta", { sessionID: "ses_primary", messageID: "unknown", partID: "missing-prefix", field: "text", delta: "unsafe overlap" })
+    assert.equal((await watch.next()).unavailable, "native_session_source_unavailable",
+      "an unobserved delta prefix cannot be guessed from a possibly newer HTTP snapshot")
+  } finally { watch?.socket.destroy(); await native.dispose() }
 }
 
-async function native_tui_user_queue_contract() {
-  const registration = join(root, "native-tui.json")
-  const environment = Object.fromEntries(["OPENCODE_LOGONOMIC_EVENT_RELAY_ENABLED",
-    "OPENCODE_LOGONOMIC_WAKE_REGISTRATION", "LOGONOMIC_PROVIDER_HELPERS_DIR"].map((name) => [name, process.env[name]]))
+async function tui_contract() {
+  const environment = Object.fromEntries(["OPENCODE_LOGONOMIC_EVENT_RELAY_ENABLED", "OPENCODE_LOGONOMIC_WAKE_REGISTRATION", "LOGONOMIC_PROVIDER_HELPERS_DIR"].map(name => [name, process.env[name]]))
+  const registration = join(root, "tui.json")
   process.env.OPENCODE_LOGONOMIC_EVENT_RELAY_ENABLED = "1"
   process.env.OPENCODE_LOGONOMIC_WAKE_REGISTRATION = JSON.stringify(registration)
   delete process.env.LOGONOMIC_PROVIDER_HELPERS_DIR
-  const prompts = []
-  const synthetic = []
-  let route = { type: "session", sessionID: "ses_primary" }
-  let listener
-  let permissions = []
-  let forms = []
-  let fail_after_dispatch = false
-  const sessions = new Map([["ses_primary", { id: "ses_primary", outcome: "interrupted" }],
-    ["ses_other", { id: "ses_other" }]])
-  let native
-  let watch
+  let route = { type: "session", sessionID: "ses_primary" }, listener, enabled = true, fail_prompt = false, reject_form = false, pending_prompt
+  let permissions = [{ id: "perm_child", sessionID: "ses_child", action: "read", save: [] }]
+  let forms = [{ id: "form_1", sessionID: "ses_primary", title: "Typed native form", fields: [
+    { key: "count", type: "integer", required: true, default: 2 }, { key: "tags", type: "multiselect", options: [{ label: "A", value: "a" }], default: ["a"] },
+    { key: "confirm", type: "boolean", when: [{ key: "count", op: "eq", value: 2 }] },
+    { key: "member", type: "string", when: [{ key: "tags", op: "neq", value: "a" }] },
+    { key: "external", type: "external", title: "Complete the sign-in", url: "https://example.test/authorize" },
+  ] }]
+  const sessions = new Map([["ses_primary", { id: "ses_primary", location: { directory: "/new" }, outcome: "interrupted" }],
+    ["ses_other", { id: "ses_other", location: { directory: "/other" } }], ["ses_child", { id: "ses_child", parentID: "ses_primary" }]])
+  const rows = new Map([["ses_primary", [{ id: "user1", type: "user", text: "A human question" },
+    { id: "assistant1", type: "assistant", time: { completed: 1 }, content: [
+      { type: "text", text: "```mermaid\ngraph TD\n  A --> B\n```" },
+      { type: "tool", id: "tool_original", name: "native_app", state: { status: "completed", input: { count: 2 }, content: [{ type: "text", text: "Ready" }], metadata: { mcpApp: {
+        server: "origin_server", tool: "origin_tool", resourceUri: "ui://origin/view", content: [{ type: "text", text: "Native result" }],
+        structuredContent: { count: 2 }, meta: { context: "native" },
+      } } } },
+    ] }, { id: "location2", type: "location-switched", previous: { location: { directory: "/old" } } }]],
+    ["ses_other", [{ id: "other_user", type: "user", text: "Other conversation" }]]])
+  const calls = [], prompts = [], replies = [], synthetic = []
+  const data = {
+    listen(callback) { listener = callback; return () => { listener = undefined } },
+    location: { flag: (name) => name === "mcp_apps" && enabled },
+    session: {
+      get: key => sessions.get(key), status: () => "running", family: key => key === "ses_primary" ? ["ses_child"] : [],
+      pending: { list: () => [] }, permission: { list: key => permissions.filter(item => item.sessionID === key) },
+      form: { list: key => forms.filter(item => item.sessionID === key) },
+      message: { list: key => rows.get(key) ?? [], get: (session, message) => rows.get(session)?.find(row => row.id === message), loading: () => false },
+    },
+  }
+  const client = {
+    session: {
+      get: async ({ sessionID }) => sessions.get(sessionID), active: async () => ({ ses_primary: {} }), inbox: { list: async () => [] },
+      synthetic: async request => { synthetic.push(request); return { id: "synthetic", type: "synthetic", sessionID: request.sessionID } },
+      prompt: async request => { prompts.push(request); if (pending_prompt) { pending_prompt.entered.resolve(); await pending_prompt.release.promise }
+        if (fail_prompt) throw new Error("native ACK lost"); return { id: "native_user_" + prompts.length, type: "user", sessionID: request.sessionID } },
+      form: { list: async () => forms, reply: async request => {
+        if (reject_form) throw { _tag: "FormAlreadySettledError" }
+        replies.push(request)
+      }, cancel: async request => { replies.push(request) } },
+    },
+    permission: { list: async () => permissions, reply: async request => { replies.push(request) } },
+    experimental: { mcp: { app: {
+      resource: async request => { calls.push({ kind: "resource", request }); return { location: request.location,
+        data: { server: request.server, uri: request.uri, contents: [{ type: "text", uri: request.uri, mimeType: "text/html;profile=mcp-app", text: "<div>Native app</div>", _meta: { ui: { csp: { connectDomains: ["https://example.test"] }, permissions: {} } } }] } } },
+      call: async request => { calls.push({ kind: "call", request }); return { location: request.location, data: { isError: false, content: [{ type: "text", text: "Action result" }], structuredContent: { checked: true } } } },
+    } } },
+  }
+  let native, watch
   try {
-    native = await create_tui_integration({
-      ui: { router: { current: () => route } },
-      data: {
-        listen(callback) { listener = callback; return () => { listener = undefined } },
-        session: {
-          get: (id) => sessions.get(id), status: () => "running", family: (id) => [id],
-          pending: { list: () => [{ id: "already-queued" }] },
-          permission: { list: () => [] }, form: { list: () => [] },
-        },
-      },
-      client: {
-        session: {
-          get: async ({ sessionID }) => sessions.get(sessionID), active: async () => ({ ses_primary: {} }),
-          inbox: { list: async () => [{ id: "already-queued" }] }, form: { list: async () => forms },
-          synthetic: async (request) => { synthetic.push(request); return { id: "synthetic", type: "synthetic", sessionID: request.sessionID } },
-          prompt: async (request, options) => {
-            prompts.push({ request, options })
-            if (fail_after_dispatch) throw new Error("native queue acknowledgement lost")
-            return { id: "native-inbox-user", type: "user", sessionID: request.sessionID }
-          },
-        },
-        permission: { list: async () => permissions },
-      },
-    })
-    assert(native)
+    native = await create_tui_integration({ client, data, ui: { router: { current: () => route } } })
     native.select()
-    await Promise.resolve()
     const binding = JSON.parse(await readFile(registration, "utf8"))
-    assert.equal((await send(binding, { operation: "inspect" })).reason, "provider_busy")
-    watch = await open(binding, { operation: "chat-watch" })
-    assert.deepEqual(await watch.next(), { watching: true })
-    listener({ details: { type: "session.text.delta", data: { sessionID: "ses_primary", assistantMessageID: "ephemeral" } } })
-    listener({ details: { type: "session.text.ended", data: { sessionID: "ses_other", assistantMessageID: "other" } } })
-    listener({ details: { type: "session.text.ended", data: { sessionID: "ses_primary", assistantMessageID: "persisted-message" } } })
-    assert.deepEqual(await watch.next(), { ids: ["persisted-message"], reset: false },
-      "native persisted boundaries push only the watched conversation's records")
-
-    const request = { operation: "chat-submit", message_id: message_id(20), text: "A queued human follow-up" }
-    const accepted = await send(binding, request)
-    assert.equal(accepted.disposition, "accepted", "human queue input must remain available during native execution")
-    assert.deepEqual(prompts[0].request, { sessionID: "ses_primary", text: request.text, delivery: "queue", resume: true })
-    assert(prompts[0].options.signal instanceof AbortSignal)
-    assert.equal(synthetic.length, 0, "explicit human input cannot enter the synthetic wake operation")
-    assert.deepEqual(await send(binding, request), accepted)
-    assert.equal(prompts.length, 1)
-
-    permissions = [{ id: "native-approval", sessionID: "ses_primary" }]
-    assert.equal((await send(binding, { ...request, message_id: message_id(21) })).disposition, "rejected")
-    assert.equal(prompts.length, 1, "native approvals are rechecked before queue mutation")
-    permissions = []
-    forms = [{ id: "native-question", sessionID: "ses_primary" }]
-    assert.equal((await send(binding, { ...request, message_id: message_id(22) })).disposition, "rejected")
-    assert.equal(prompts.length, 1)
-    forms = []
-    fail_after_dispatch = true
-    const uncertain_request = { ...request, message_id: message_id(23) }
-    const uncertain = await send(binding, uncertain_request)
-    assert.equal(uncertain.disposition, "uncertain")
-    assert.deepEqual(await send(binding, uncertain_request), uncertain)
-    assert.equal(prompts.length, 2, "native queue acknowledgement loss cannot resend the user prompt")
-
-    const closed = once(watch.socket, "close")
-    route = { type: "session", sessionID: "ses_other" }
-    native.select()
-    await bounded(closed, "native TUI selection change")
-    assert.equal((await send(binding, { ...request, message_id: message_id(24) })).disposition, "unavailable")
-    assert.equal(prompts.length, 2, "a different selected native conversation cannot receive the old prompt")
+    watch = await open(binding, "chat-open", { stream_id: id(20), conversation_id: "ses_primary" })
+    assert.equal((await watch.next()).result.conversation_id, "ses_primary")
+    const view = projection(watch)
+    await view.until(({ records }) => [...records.values()].some(record => record.kind === "widget"))
+    const widget = [...view.records.values()].find(record => record.kind === "widget")
+    assert.deepEqual(widget.widget.data.tool_input, { count: 2 }, "widget input is the completed original arguments")
+    assert.deepEqual(calls[0].request, { server: "origin_server", location: { directory: "/old" }, sessionID: "ses_primary", uri: "ui://origin/view" })
+    const pending_form = [...view.requests.values()].find(request => request.kind === "form")
+    assert.deepEqual(pending_form.data.ui_schema.confirm.when, { count: 2 })
+    assert.deepEqual(pending_form.data.ui_schema.member.visibility_schema.allOf[0], { required: ["tags"], properties: { tags: { not: { contains: { const: "a" } } } } })
+    assert.equal(pending_form.data.schema.properties.external.const, true, "native external acknowledgments stay explicit typed fields")
+    const answer = { count: 7, tags: [], member: "typed", external: true }
+    const response = { stream_id: id(20), operation_id: id(21), request_id: pending_form.id, revision: pending_form.revision, kind: "answer", response: answer }
+    assert.equal((await send(binding, "chat-respond", response)).result.disposition, "accepted")
+    assert.deepEqual(replies[0], { sessionID: "ses_primary", formID: "form_1", answer })
+    reject_form = true
+    assert.equal((await send(binding, "chat-respond", { ...response, operation_id: id(31) })).result.disposition, "rejected",
+      "a native definitive settlement error is not transport uncertainty")
+    reject_form = false
+    const approval = [...view.requests.values()].find(request => request.kind === "approval")
+    assert.equal((await send(binding, "chat-respond", { ...response, operation_id: id(22), request_id: approval.id, revision: approval.revision, response: { decision: "once" } })).result.disposition, "accepted")
+    assert.deepEqual(replies[1], { sessionID: "ses_child", requestID: "perm_child", decision: "once" })
+    const action = { stream_id: id(20), operation_id: id(23), message_id: widget.message_id, record_id: widget.id,
+      widget_id: widget.widget.id, tool_call_id: widget.tool_call_id, resource_id: widget.widget.resource.id,
+      resource_version: widget.widget.resource.version, name: "tools/call", arguments: { name: "refresh", arguments: { count: 9 } } }
+    const acted = await send(binding, "chat-app-action", action)
+    assert.equal(acted.result.disposition, "accepted")
+    assert.deepEqual(acted.result.data.structuredContent, { checked: true })
+    assert.deepEqual(calls.at(-1).request, { server: "origin_server", location: { directory: "/old" }, sessionID: "ses_primary", name: "refresh", arguments: { count: 9 } })
+    assert.equal((await send(binding, "chat-app-action", { ...action, operation_id: id(24), name: "resources/read", arguments: { uri: "ui://origin/secondary" } })).result.disposition, "accepted")
+    assert.equal(calls.at(-1).request.server, "origin_server")
+    rows.get("ses_primary")[1].content[1].state.metadata.mcpApp.server = "replacement_server"
+    listener({ details: { type: "session.tool.updated", data: { sessionID: "ses_primary" } } })
+    await view.until(({ records, event }) => event.reset || [...records.values()].some(record => record.kind === "widget" && record.widget.id !== widget.widget.id))
+    assert.equal((await send(binding, "chat-app-action", { ...action, operation_id: id(32) })).result.disposition, "unavailable",
+      "replacing the originating native server revokes the old frame before dispatch")
+    route = { type: "session", sessionID: "ses_other" }; native.select()
+    const attachment = join(root, "native-image.png")
+    await writeFile(attachment, Buffer.from([1, 2, 3]))
+    const input = { stream_id: id(20), operation_id: id(25), inputs: [{ kind: "text", text: "Explicitly selected original chat" },
+      { kind: "image", path: attachment, mime_type: "image/png" }] }
+    assert.equal((await send(binding, "chat-submit", input)).result.disposition, "accepted")
+    assert.equal(prompts[0].sessionID, "ses_primary", "terminal selection cannot retarget held chat")
+    assert.deepEqual(prompts[0].files, [{ uri: "data:image/png;base64,AQID", name: "native-image.png" }],
+      "the native server receives chosen file bytes, never a path that could name a different remote file")
+    assert.equal(prompts[0].delivery, "queue"); assert.equal(synthetic.length, 0)
+    enabled = false; listener({ details: { type: "mcp.updated", data: {} } })
+    await view.until(({ state, event }) => event.reset && !state.features.find(feature => feature.id === "widgets").available)
+    assert.equal((await send(binding, "chat-app-action", { ...action, operation_id: id(26) })).result.disposition, "unavailable")
+    assert.equal((await send(binding, "chat-resource", { stream_id: id(20), resource_id: widget.widget.resource.id, version: widget.widget.resource.version, offset: 0, max_bytes: 4096 })).result.available, false)
+    forms = []; permissions = []; listener({ details: { type: "session.form.replied", data: { sessionID: "ses_primary" } } })
+    await view.until(({ requests }) => requests.size === 0)
+    assert.equal((await send(binding, "chat-respond", { ...response, operation_id: id(27) })).result.disposition, "rejected")
+    fail_prompt = true
+    const lost = { ...input, operation_id: id(28) }
+    assert.equal((await send(binding, "chat-submit", lost)).result.disposition, "uncertain")
+    assert.equal((await send(binding, "chat-submit", lost)).result.disposition, "uncertain")
+    assert.equal(prompts.length, 2)
+    fail_prompt = false; pending_prompt = { entered: defer(), release: defer() }
+    const submitted = send(binding, "chat-submit", { ...input, operation_id: id(29) })
+    await bounded(pending_prompt.entered.promise, "native prompt did not enter")
+    await watch.close(); pending_prompt.release.resolve()
+    assert.equal((await submitted).result.disposition, "accepted", "closing presentation cannot erase a known native ACK")
   } finally {
-    watch?.socket.destroy()
-    await bounded(native?.dispose(), "native TUI disposal")
-    assert.equal(listener, undefined, "native data listener belongs to the integration lifetime")
-    for (const [name, value] of Object.entries(environment)) {
-      if (value === undefined) delete process.env[name]
-      else process.env[name] = value
-    }
+    pending_prompt?.release.resolve(); watch?.socket.destroy(); await native?.dispose()
+    assert.equal(listener, undefined)
+    for (const [name, value] of Object.entries(environment)) if (value === undefined) delete process.env[name]; else process.env[name] = value
   }
 }
 
-function deferred() {
-  let resolve
-  const promise = new Promise((accept) => { resolve = accept })
-  return { promise, resolve }
-}
-
-async function stream_receipt_lifetime_contract() {
-  const registration = join(root, "stream-receipts.json")
-  let human_calls = 0
-  let wake_calls = 0
-  let pending
-  const bridge = await create_wake_bridge({
-    inspect: () => ({ available: true }),
-    chat_inspect: () => ({ available: true }),
-    async notify(_id, _text, _signal, mark_submitted) {
-      mark_submitted()
-      ++wake_calls
-      return { disposition: "accepted" }
-    },
-    async chat_submit(_id, text, signal, mark_submitted) {
-      if (text === "close before dispatch") {
-        pending.entered.resolve()
-        await pending.release.promise
-      }
-      mark_submitted()
-      ++human_calls
-      if (text === "close after dispatch" || text === "uncertain after close") {
-        pending.entered.resolve()
-        await pending.release.promise
-        assert.equal(signal.aborted, false, "closing observation cannot abort already-dispatched human input")
-      }
-      if (text === "uncertain after close") throw new Error("native acceptance response lost")
-      return { disposition: "accepted" }
-    },
-  }, registration)
-  assert(bridge)
-  const binding = JSON.parse(await readFile(registration, "utf8"))
-  let watch
-  try {
-    const stream = message_id(5000)
-    watch = await open(binding, { operation: "chat-watch", stream_id: stream })
-    assert.deepEqual(await watch.next(), { watching: true })
-    let first
-    for (let index = 0; index < 1024; ++index) {
-      const response = await send(binding, { operation: "chat-submit", stream_id: stream,
-        message_id: message_id(10000 + index), text: `Human prompt ${index}` })
-      assert.equal(response.disposition, "accepted", "human receipts must not exhaust the mailbox table")
-      if (!index) first = response
-    }
-    assert.equal(human_calls, 1024)
-    assert.deepEqual(await send(binding, { operation: "chat-submit", stream_id: stream,
-      message_id: message_id(12000), text: "At capacity" }), {
-      disposition: "unavailable", reason: "session_chat_message_capacity",
-    })
-    assert.deepEqual(await send(binding, { operation: "chat-submit", stream_id: stream,
-      message_id: message_id(10000), text: "Human prompt 0" }), first,
-      "capacity cannot evict an admitted ID or contradict its receipt")
-    const notice = { operation: "notify", notification_id: "mailbox-receipt", instruction: "Read the mailbox" }
-    const wake = await send(binding, notice)
-    assert.equal(wake.disposition, "accepted", "human traffic cannot consume mailbox receipt capacity")
-    assert.equal(wake_calls, 1)
-    await watch.close()
-    const replacement = message_id(5001)
-    watch = await open(binding, { operation: "chat-watch", stream_id: replacement })
-    assert.deepEqual(await watch.next(), { watching: true })
-    assert.equal((await send(binding, { operation: "chat-submit", stream_id: stream,
-      message_id: message_id(10000), text: "Human prompt 0" })).disposition, "unavailable",
-      "retired native stream cannot dispatch after its watch closes")
-    assert.equal((await send(binding, { operation: "chat-submit", stream_id: replacement,
-      message_id: message_id(12001), text: "New explicit prompt" })).disposition, "accepted",
-      "a new watched stream has fresh bounded capacity in the same original native process")
-    assert.equal(human_calls, 1025)
-    assert.deepEqual(await send(binding, notice), wake)
-    assert.equal(wake_calls, 1, "closing chat cannot retire mailbox receipts")
-    await watch.close()
-    for (let index = 0; index < 129; ++index) {
-      watch = await open(binding, { operation: "chat-watch", stream_id: message_id(7000 + index) })
-      assert.deepEqual(await watch.next(), { watching: true }, "closed native ledgers must release their bounded stream slots")
-      await watch.close()
-    }
-
-    for (const [index, text, expected, increment] of [
-      [0, "close before dispatch", "unavailable", 0],
-      [1, "close after dispatch", "accepted", 1],
-      [2, "uncertain after close", "uncertain", 1],
-    ]) {
-      const stream_id = message_id(6000 + index)
-      watch = await open(binding, { operation: "chat-watch", stream_id })
-      assert.deepEqual(await watch.next(), { watching: true })
-      pending = { entered: deferred(), release: deferred() }
-      const request = { operation: "chat-submit", stream_id, message_id: message_id(13000 + index), text }
-      const before = human_calls
-      const result = send(binding, request)
-      await bounded(pending.entered.promise, "native input phase")
-      await watch.close()
-      pending.release.resolve()
-      const outcome = await result
-      assert.equal(outcome.disposition, expected, text)
-      assert.equal(human_calls, before + increment, text)
-      assert.equal((await send(binding, request)).disposition, "unavailable",
-        "closed stream cannot replay a final or uncertain operation")
-      assert.equal(human_calls, before + increment)
-    }
-  } finally {
-    pending?.release.resolve()
-    watch?.socket.destroy()
-    await bounded(bridge.dispose(), "native receipt stream disposal")
-  }
-}
-
-try {
-  await bridge_contract()
-  await public_user_prompt_contract()
-  await native_tui_user_queue_contract()
-  await stream_receipt_lifetime_contract()
-} finally {
-  await rm(root, { recursive: true, force: true })
-}
+try { await legacy_contract(); await tui_contract(); console.log("OpenCode native protocol fixtures passed (deterministic clients; no stock model turn).") }
+finally { await rm(root, { recursive: true, force: true }) }

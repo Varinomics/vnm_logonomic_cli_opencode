@@ -1,5 +1,7 @@
 import { create_wake_bridge, wake_identity as identity, wake_unavailable as unavailable } from "./logonomic_opencode_bridge.mjs"
 
+import { create_legacy_chat } from "./logonomic_opencode_chat.mjs"
+
 const max_sessions = 128
 
 export async function create_session_wake(client, registration_file) {
@@ -63,36 +65,14 @@ export async function create_session_wake(client, registration_file) {
     return { available: true }
   }
 
+  const rich = create_legacy_chat(client, {
+    sessions: () => [...sessions.keys()], selected: () => selected,
+    context: (id) => sessions.get(id)?.incomplete ? undefined : sessions.get(id)?.context,
+    generation: (id) => sessions.get(id)?.generation,
+  })
   const bridge = await create_wake_bridge({
     inspect: readiness,
-    chat_inspect(session_id) {
-      return sessions.has(session_id) && (!selected || session_id === selected)
-        ? { available: true } : unavailable("provider_session_unavailable")
-    },
-    async chat_submit(session_id, text, signal, mark_submitted) {
-      const record = sessions.get(session_id)
-      if (!record?.context || record.incomplete || (selected && selected !== session_id)) return {
-        disposition: "unavailable", reason: "provider_turn_context_unavailable",
-      }
-      const generation = record.generation
-      const [session, status] = await Promise.all([
-        client.session.get({ path: { id: session_id }, signal, throwOnError: true }),
-        client.session.status({ signal, throwOnError: true }),
-      ])
-      if (session.error || session.data?.id !== session_id || session.data.parentID || status.error || !status.data) return {
-        disposition: "unavailable", reason: "provider_session_unavailable",
-      }
-      if (record.generation !== generation || record.blocked.size ||
-          (status.data[session_id]?.type ?? "idle") !== "idle") return {
-        disposition: "rejected", reason: "provider_state_changed",
-      }
-      // The public user-prompt API preserves the native editor draft. Unlike a
-      // mailbox wake, an explicit human prompt may continue an interrupted turn.
-      mark_submitted()
-      const result = await client.session.promptAsync({ path: { id: session_id },
-        body: { ...record.context, parts: [{ type: "text", text }] }, signal, throwOnError: true })
-      return { disposition: result.error ? "uncertain" : "accepted" }
-    },
+    rich,
     async notify(session_id, instruction, signal, mark_submitted) {
       const record = sessions.get(session_id)
       const generation = record.generation
@@ -148,22 +128,20 @@ export async function create_session_wake(client, registration_file) {
       if (!identity(message?.agent) || !identity(message?.model?.providerID) ||
           !identity(message?.model?.modelID) ||
           (variant !== undefined && (typeof variant !== "string" ||
-            Buffer.byteLength(variant, "utf8") > 1024))) { record.context = undefined; return }
+            Buffer.byteLength(variant, "utf8") > 1024))) { record.context = undefined; rich?.context_changed(input.sessionID); return }
       record.context = {
         agent: message.agent,
         model: { providerID: message.model.providerID, modelID: message.model.modelID },
         ...(variant !== undefined ? { variant } : {}),
       }
       record.turn_id = message.id
+      rich?.context_changed(input.sessionID)
     },
     event(event) {
       const properties = event?.properties
       const session_id = properties?.sessionID ?? properties?.info?.sessionID ?? properties?.part?.sessionID ?? properties?.info?.id
       if (!identity(session_id)) return
-      if (["message.updated", "message.removed", "message.part.updated", "message.part.removed"].includes(event.type)) {
-        const id = properties.info?.id ?? properties.part?.messageID ?? properties.messageID
-        if (identity(id)) bridge.changed(session_id, { ids: [id], reset: false })
-      }
+      rich?.event(event)
       const session_fact = event.type === "session.created" || event.type === "session.updated"
       if (event.type === "session.deleted" || (session_fact && properties.info?.parentID)) {
         bridge.revoke(session_id)
@@ -180,11 +158,10 @@ export async function create_session_wake(client, registration_file) {
         const revert = JSON.stringify(properties.info.revert ?? null)
         if (record && record.revert !== revert) {
           record.revert = revert
-          bridge.changed(session_id, { ids: [], reset: true })
         }
         return
       }
-      const asked = event.type === "permission.asked" || event.type === "question.asked"
+      const asked = event.type === "permission.asked" || event.type === "permission.updated" || event.type === "question.asked"
       const record = asked ? input_record(session_id, true) : sessions.get(session_id) ?? unresolved.get(session_id)
       if (!record) return
       if (event.type === "session.status") {
@@ -204,7 +181,7 @@ export async function create_session_wake(client, registration_file) {
       }
       if (event.type === "permission.replied" || event.type === "question.replied" ||
           event.type === "question.rejected") {
-        record.blocked.delete(properties.requestID ?? properties.id)
+        record.blocked.delete(properties.requestID ?? properties.permissionID ?? properties.id)
         if (!record.blocked.size && !record.context) unresolved.delete(session_id)
         ++record.generation
       }

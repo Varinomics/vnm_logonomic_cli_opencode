@@ -6,7 +6,6 @@ import { createServer } from "node:net"
 const max_request_bytes = 524288
 const max_sessions = 128
 const max_receipts = 256
-const max_chat_receipts = 1024
 const max_chat_streams = 128
 const max_retired_correlations = 256
 const operation_timeout_ms = 4000
@@ -29,8 +28,10 @@ export async function create_wake_bridge(native, registration_file) {
   const submitting = new Set()
   const sockets = new Set()
   const operations = new Map()
-  const chat_watches = new Map()
-  const chat_streams = new Map()
+  const rich_submissions = new Map()
+  const rich_streams = new Map()
+  const rich_retired = new Set()
+  const rich_operations = new Set()
   let disposed = false
   let registered = false
   function unregister() {
@@ -43,7 +44,7 @@ export async function create_wake_bridge(native, registration_file) {
 
   function readiness(session_id) {
     if (disposed) return wake_unavailable("provider_disposed")
-    if (submitting.has(session_id)) return wake_unavailable("provider_busy")
+    if (submitting.has(session_id) || rich_submissions.has(session_id)) return wake_unavailable("provider_busy")
     return native.inspect(session_id)
   }
 
@@ -54,43 +55,134 @@ export async function create_wake_bridge(native, registration_file) {
         wake_identity(request.provider_session_id) && /^[a-f0-9]{32}$/.test(request.transition_nonce ?? "")
   }
 
-  function chat_readiness(session_id) {
-    if (disposed || typeof native.chat_inspect !== "function") return wake_unavailable("provider_chat_unavailable")
-    return native.chat_inspect(session_id)
-  }
-
-  function bind(request) {
-    const id = request.provider_session_id
-    const current = correlations.get(id)
-    if ((current && current !== request.transition_nonce) ||
-        retired_correlations.has(`${id}\0${request.transition_nonce}`)) return false
-    if (!current) {
-      if (correlations.size >= max_sessions || retired_correlations.size >= max_retired_correlations) return false
-      correlations.set(id, request.transition_nonce)
+  const rich_authority = (request) => `${request.instance_id}\0${request.provider_session_id}\0${request.transition_nonce}`
+  function write_rich(socket, value) {
+    const bytes = `${JSON.stringify(value)}\n`
+    if (Buffer.byteLength(bytes, "utf8") > 16 * 1024 * 1024 || socket.writableLength + Buffer.byteLength(bytes, "utf8") > 16 * 1024 * 1024) {
+      socket.destroy()
+      return false
     }
+    socket.write(bytes)
     return true
   }
 
-  const chat_key = (request) => `${request.provider_session_id}\0${request.transition_nonce}\0${request.stream_id}`
-  function collect_chat_stream(stream) {
-    if (stream.closed && stream.pending === 0 && chat_streams.get(stream.key) === stream) {
-      chat_streams.delete(stream.key)
-      stream.receipts.clear()
-      stream.inputs.clear()
+  async function rich_dispatch(request, socket, clear_deadline) {
+    if (!authenticated(request) || !native.rich || !request.payload || typeof request.payload !== "object" || Array.isArray(request.payload)) {
+      socket.end(`${JSON.stringify({ result: { available: false, reason: "native_chat_bridge_unavailable" } })}\n`)
+      return
     }
-  }
-
-  function close_chat_watch(socket) {
-    const watch = chat_watches.get(socket)
-    if (!watch) return
-    chat_watches.delete(socket)
-    const stream = watch.stream
-    stream.watches.delete(socket)
-    if (stream.watches.size) return
-    // Admission closes before pending native calls settle. A dispatched call
-    // retains its stream object and final/uncertain result through completion.
-    stream.closed = true
-    collect_chat_stream(stream)
+    const payload = request.payload
+    if (request.operation === "chat-list") {
+      socket.end(`${JSON.stringify({ result: await native.rich.list(payload) })}\n`)
+      return
+    }
+    if (!/^[a-f0-9]{32}$/.test(payload.stream_id ?? "")) { socket.destroy(); return }
+    if (request.operation === "chat-open") {
+      if (rich_streams.size >= max_chat_streams || rich_retired.size + rich_streams.size >= 4096 ||
+          rich_streams.has(payload.stream_id) || rich_retired.has(payload.stream_id)) {
+        socket.end('{"result":{"available":false,"reason":"native_chat_stream_capacity"}}\n')
+        return
+      }
+      // Reserve before native acquisition. EOF cannot leave an invisible view
+      // alive or let the same stream identity be reacquired after retirement.
+      const held = { authority: rich_authority(request), socket, view: undefined, receipts: new Map(), pending: 0, closed: false }
+      rich_streams.set(payload.stream_id, held)
+      socket.once("close", () => {
+        held.closed = true
+        held.view?.close()
+        rich_streams.delete(payload.stream_id)
+        rich_retired.add(payload.stream_id)
+      })
+      let active = false
+      const queued = []
+      let queued_bytes = 0
+      const opened = await native.rich.open(payload, (value) => {
+        if (held.closed) return
+        if (active) {
+          write_rich(socket, value)
+          if (value.unavailable) socket.end()
+          return
+        }
+        queued_bytes += Buffer.byteLength(JSON.stringify(value), "utf8")
+        if (queued_bytes > 16 * 1024 * 1024) { socket.destroy(); return }
+        queued.push(value)
+      })
+      held.view = opened?.view
+      if (held.closed || !opened?.result?.available) {
+        held.view?.close()
+        socket.end('{"result":{"available":false,"reason":"native_session_unavailable"}}\n')
+        return
+      }
+      clear_deadline()
+      socket.unref()
+      if (!write_rich(socket, { result: opened.result })) return
+      active = true
+      for (const value of queued) {
+        if (!write_rich(socket, value)) return
+        if (value.unavailable) { socket.end(); return }
+      }
+      opened.start()
+      return
+    }
+    const held = rich_streams.get(payload.stream_id)
+    if (!held || held.closed || held.authority !== rich_authority(request)) {
+      socket.end(`${JSON.stringify({ result: request.operation === "chat-resource"
+        ? { available: false, reason: "native_chat_closed" }
+        : { disposition: "unavailable", reason: "native_chat_closed" } })}\n`)
+      return
+    }
+    if (request.operation === "chat-resource") {
+      const result = await held.view.read_resource(payload)
+      write_rich(socket, result)
+      socket.end()
+      return
+    }
+    const method = { "chat-submit": "submit", "chat-respond": "respond", "chat-app-action": "app_action" }[request.operation]
+    if (!method || typeof held.view[method] !== "function" || !/^[a-f0-9]{32}$/.test(payload.operation_id ?? "")) {
+      socket.end('{"result":{"disposition":"rejected","reason":"native_chat_operation_invalid"}}\n')
+      return
+    }
+    const digest = createHash("sha256").update(JSON.stringify([request.operation, payload])).digest("hex")
+    const prior = held.receipts.get(payload.operation_id)
+    if (prior) {
+      socket.end(`${JSON.stringify(prior.digest === digest ? prior.result : {
+        result: { disposition: "rejected", reason: "native_chat_operation_conflict" },
+      })}\n`)
+      return
+    }
+    if (held.receipts.size >= 1024 || held.pending >= 32) {
+      socket.end('{"result":{"disposition":"unavailable","reason":"native_chat_operation_capacity"}}\n')
+      return
+    }
+    const entry = { digest, result: { result: { disposition: "uncertain", reason: "native_chat_operation_in_flight" } } }
+    held.receipts.set(payload.operation_id, entry)
+    ++held.pending
+    const session_id = held.view.session_id
+    if (method === "submit") rich_submissions.set(session_id, (rich_submissions.get(session_id) ?? 0) + 1)
+    let dispatched = false
+    const controller = new AbortController()
+    rich_operations.add(controller)
+    const timer = setTimeout(() => controller.abort(), 60000)
+    try {
+      entry.result = await held.view[method](payload, controller.signal, () => {
+        if (disposed || held.closed || controller.signal.aborted) throw new Error("native_chat_closed")
+        dispatched = true
+      })
+    } catch {
+      entry.result = { result: { disposition: dispatched ? "uncertain" : "unavailable",
+        reason: dispatched ? "native_chat_dispatch_uncertain" : "native_chat_operation_unavailable" } }
+    } finally {
+      clearTimeout(timer)
+      rich_operations.delete(controller)
+      --held.pending
+      if (method === "submit") {
+        const count = rich_submissions.get(session_id) - 1
+        if (count) rich_submissions.set(session_id, count)
+        else rich_submissions.delete(session_id)
+      }
+    }
+    write_rich(socket, entry.result)
+    socket.end()
   }
 
   async function dispatch(request) {
@@ -103,100 +195,63 @@ export async function create_wake_bridge(native, registration_file) {
         disposition: "unavailable", reason: "provider_correlation_changed",
       }
     }
-    const human = request.operation === "chat-submit"
-    if (human) {
-      if (!/^[a-f0-9]{32}$/.test(request.message_id ?? "") || typeof request.text !== "string" ||
-          !request.text.length || request.text.includes("\0") || Buffer.byteLength(request.text, "utf8") > 49152 ||
-          !/^[a-f0-9]{32}$/.test(request.stream_id ?? "") ||
-          typeof native.chat_submit !== "function") return { error: "invalid_request" }
-    }
-    if (!human && request.operation !== "inspect" &&
+    if (request.operation !== "inspect" &&
         (request.operation !== "notify" || !wake_identity(request.notification_id) ||
          typeof request.instruction !== "string" || !request.instruction.trim() ||
          Buffer.byteLength(request.instruction, "utf8") > 16384)) return { error: "invalid_request" }
-    const id = human ? `chat:${request.message_id}` : request.notification_id
+    const id = request.notification_id
     const key = `${session_id}\0${id}`
-    const stream = human ? chat_streams.get(chat_key(request)) : undefined
-    if (human && (!stream || stream.closed)) return { disposition: "unavailable", reason: "session_chat_closed" }
-    const held_receipts = human ? stream.receipts : receipts
-    const digest = human ? createHash("sha256").update(request.text).digest("hex") : undefined
-    const previous = held_receipts.get(key)
-    if (previous && request.operation !== "inspect") {
-      if (human && stream.inputs.get(key) !== digest) return {
-        disposition: "rejected", reason: "session_chat_message_conflict",
-      }
-      return previous
-    }
-    const ready = human ? chat_readiness(session_id) : readiness(session_id)
-    if (human) {
-      if (!ready.available || !bind(request)) return { disposition: "unavailable", reason: ready.reason ?? "provider_correlation_changed" }
-      if (submitting.has(session_id)) return { disposition: "rejected", reason: "provider_input_in_flight" }
-    }
+    const previous = receipts.get(key)
+    if (previous && request.operation !== "inspect") return previous
+    const ready = readiness(session_id)
     if (!correlation && request.operation === "inspect" && ready.reason !== "provider_session_unavailable") {
-      if (correlations.size >= max_sessions || retired_correlations.size >= max_retired_correlations) {
-        return request.operation === "inspect" ? wake_unavailable("provider_session_capacity") : {
-          disposition: "unavailable", reason: "provider_session_capacity",
-        }
-      }
+      if (correlations.size >= max_sessions || retired_correlations.size >= max_retired_correlations) return wake_unavailable("provider_session_capacity")
       correlations.set(session_id, request.transition_nonce)
     }
     if (request.operation === "inspect") return ready
-
     if (!ready.available) return {
       disposition: ready.reason === "provider_busy" || ready.reason === "provider_awaiting_input"
         ? "deferred" : "unavailable", reason: ready.reason,
     }
-    if (!correlations.has(session_id)) return {
-      disposition: "unavailable", reason: "provider_inspection_required",
-    }
+    if (!correlations.has(session_id)) return { disposition: "unavailable", reason: "provider_inspection_required" }
     // Eviction would allow a retried notification to start a second turn.
-    if (held_receipts.size >= (human ? max_chat_receipts : max_receipts)) return {
-      disposition: "unavailable", reason: human ? "session_chat_message_capacity" : "provider_receipt_capacity",
-    }
+    if (receipts.size >= max_receipts) return { disposition: "unavailable", reason: "provider_receipt_capacity" }
     submitting.add(session_id)
-    if (human) ++stream.pending
     const controller = new AbortController()
     operations.set(controller, session_id)
     const timer = setTimeout(() => controller.abort(), operation_timeout_ms)
     let submitted = false
     try {
-      const submit = human ? native.chat_submit : native.notify
-      const result = await submit(session_id, human ? request.text : request.instruction, controller.signal, () => {
-        if (disposed || controller.signal.aborted || (human && stream.closed) ||
-            correlations.get(session_id) !== request.transition_nonce) {
+      const result = await native.notify(session_id, request.instruction, controller.signal, () => {
+        if (disposed || controller.signal.aborted || correlations.get(session_id) !== request.transition_nonce) {
           throw new Error("Wake was cancelled before submission")
         }
         submitted = true
-        if (human) stream.inputs.set(key, digest)
-        held_receipts.set(key, { disposition: "uncertain", reason: "provider_acceptance_unknown" })
+        receipts.set(key, { disposition: "uncertain", reason: "provider_acceptance_unknown" })
       })
       if (submitted && result?.disposition === "accepted") {
         const accepted = { disposition: "accepted", receipt: `${instance_id}:${id}` }
-        held_receipts.set(key, accepted)
+        receipts.set(key, accepted)
         return accepted
       }
-      return submitted ? held_receipts.get(key) : result
+      return submitted ? receipts.get(key) : result
     } catch {
-      return submitted ? held_receipts.get(key) : {
-        disposition: "unavailable", reason: human && stream.closed ? "session_chat_closed" : "provider_status_unavailable",
-      }
+      return submitted ? receipts.get(key) : { disposition: "unavailable", reason: "provider_status_unavailable" }
     } finally {
       clearTimeout(timer)
       operations.delete(controller)
       submitting.delete(session_id)
-      if (human) { --stream.pending; collect_chat_stream(stream) }
     }
   }
 
   const server = createServer((socket) => {
-    if (disposed || sockets.size >= 8) { socket.destroy(); return }
+    if (disposed || sockets.size >= 256) { socket.destroy(); return }
     sockets.add(socket)
-    const deadline = setTimeout(() => socket.destroy(), operation_timeout_ms + 1000)
+    let deadline = setTimeout(() => socket.destroy(), operation_timeout_ms + 1000)
     socket.on("error", () => {})
     socket.on("close", () => {
       clearTimeout(deadline)
       sockets.delete(socket)
-      close_chat_watch(socket)
     })
     const chunks = []
     let byte_count = 0
@@ -216,35 +271,13 @@ export async function create_wake_bridge(native, registration_file) {
       try { request = JSON.parse(bytes.subarray(0, byte_count - 1).toString("utf8")) }
       catch { socket.destroy(); return }
       if (!request || typeof request !== "object" || Array.isArray(request)) { socket.destroy(); return }
-      if (request?.operation !== "chat-submit" && byte_count > 32768) { socket.destroy(); return }
-      if (request.operation === "chat-watch") {
-        if (!/^[a-f0-9]{32}$/.test(request.stream_id ?? "")) { socket.destroy(); return }
-        let ready
-        try { ready = authenticated(request) ? chat_readiness(request.provider_session_id) : wake_unavailable("invalid_binding") }
-        catch { socket.destroy(); return }
-        if (!ready.available || !bind(request)) {
-          socket.end(`${JSON.stringify({ error: ready.reason ?? "provider_correlation_changed" })}\n`)
-          return
-        }
-        const key = chat_key(request)
-        let stream = chat_streams.get(key)
-        if (stream?.closed || (!stream && chat_streams.size >= max_chat_streams)) {
-          socket.end(`${JSON.stringify({ error: "session_chat_stream_unavailable" })}\n`)
-          return
-        }
-        if (!stream) {
-          stream = { key, closed: false, pending: 0, watches: new Set(), receipts: new Map(), inputs: new Map() }
-          chat_streams.set(key, stream)
-        }
-        // The socket itself owns this observation. EOF, activation replacement
-        // and plugin disposal release it without a polling lease or timer.
-        stream.watches.add(socket)
-        chat_watches.set(socket, { session_id: request.provider_session_id, nonce: request.transition_nonce, stream })
+      if (request.version === 2 && request.operation?.startsWith("chat-")) {
         clearTimeout(deadline)
-        socket.unref()
-        socket.write('{"watching":true}\n')
+        deadline = setTimeout(() => socket.destroy(), 65000)
+        void rich_dispatch(request, socket, () => clearTimeout(deadline)).catch(() => socket.destroy())
         return
       }
+      if (byte_count > 32768) { socket.destroy(); return }
       void dispatch(request).then(
         (response) => socket.end(`${JSON.stringify(response)}\n`),
         () => socket.destroy(),
@@ -268,22 +301,10 @@ export async function create_wake_bridge(native, registration_file) {
   }
 
   return {
-    changed(session_id, change) {
-      const bytes = `${JSON.stringify(change)}\n`
-      for (const [socket, watch] of chat_watches) {
-        if (watch.session_id !== session_id) continue
-        // Backpressure is explicit loss. Reopening captures fresh history;
-        // unbounded native token/event queues are never retained here.
-        if (Buffer.byteLength(bytes, "utf8") > 65536 || !socket.write(bytes)) socket.destroy()
-      }
-    },
     bound(session_id) {
       return correlations.has(session_id) || submitting.has(session_id)
     },
     revoke(session_id) {
-      for (const [socket, watch] of chat_watches) {
-        if (watch.session_id === session_id) socket.destroy()
-      }
       const correlation = correlations.get(session_id)
       if (correlation) {
         retired_correlations.add(`${session_id}\0${correlation}`)
@@ -296,14 +317,17 @@ export async function create_wake_bridge(native, registration_file) {
     async dispose() {
       disposed = true
       for (const controller of operations.keys()) controller.abort()
+      for (const controller of rich_operations) controller.abort()
+      native.rich?.dispose()
       for (const socket of sockets) socket.destroy()
       await new Promise((resolve) => server.close(resolve))
       unregister()
       correlations.clear()
       retired_correlations.clear()
       receipts.clear()
-      chat_watches.clear()
-      chat_streams.clear()
+      rich_submissions.clear()
+      rich_streams.clear()
+      rich_retired.clear()
     },
   }
 }

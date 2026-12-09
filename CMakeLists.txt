@@ -217,9 +217,9 @@ add_dependencies(opencode2_native_prepare opencode_package)
 find_program(OPENCODE_NODE_EXECUTABLE node REQUIRED)
 add_test(NAME opencode_chat_native_tests COMMAND "${OPENCODE_NODE_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/opencode_chat_native_tests.mjs"
-    "${CMAKE_CURRENT_SOURCE_DIR}/package/assets/logonomic_opencode_bridge.mjs"
-    "${CMAKE_CURRENT_SOURCE_DIR}/package/assets/logonomic_opencode_wake.mjs"
-    "${CMAKE_CURRENT_SOURCE_DIR}/package/assets/logonomic_opencode_tui.mjs")
+    "${OPENCODE_PACKAGE_DIRECTORY}/assets/logonomic_opencode_bridge.mjs"
+    "${OPENCODE_PACKAGE_DIRECTORY}/assets/logonomic_opencode_wake.mjs"
+    "${OPENCODE_PACKAGE_DIRECTORY}/assets/logonomic_opencode_tui.mjs")
 set_tests_properties(opencode_chat_native_tests PROPERTIES TIMEOUT 30)
 add_executable(opencode_wake_adapter_tests tests/opencode_wake_adapter_tests.cpp)
 opencode_target(opencode_wake_adapter_tests)
