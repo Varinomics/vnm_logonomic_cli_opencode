@@ -23,7 +23,7 @@ async function open(binding, operation, payload) {
   const reader = createInterface({ input: socket, crlfDelay: Infinity }), lines = reader[Symbol.asyncIterator]()
   socket.on("error", () => {})
   await bounded(once(socket, "connect"), "native endpoint did not connect")
-  socket.write(JSON.stringify({ version: 2, ...binding, provider_session_id: "ses_primary", transition_nonce: nonce, operation, payload }) + "\n")
+  socket.write(JSON.stringify({ ...binding, version: 2, provider_session_id: "ses_primary", transition_nonce: nonce, operation, payload }) + "\n")
   return {
     socket,
     async next() { const value = await bounded(lines.next(), "native event did not arrive"); assert.equal(value.done, false); return JSON.parse(value.value) },
