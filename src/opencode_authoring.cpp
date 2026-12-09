@@ -3,6 +3,7 @@
 
 #include <logonomic_cli_addon/json_utilities.h>
 #include <logonomic_cli_addon/launcher_utilities.h>
+#include <logonomic_cli_addon/package_source.h>
 #include <logonomic_cli_addon/session_contracts.h>
 
 #include <algorithm>
@@ -72,7 +73,7 @@ bool has_no_tool_modules(const fs::path& directory)
 bool profile_files_admitted(const sdk::Environment& env)
 {
     const auto path = [&](std::string_view name) {
-        return fs::u8path(sdk::environment_value(env, name));
+        return sdk::path_from_utf8(sdk::environment_value(env, name));
     };
 #ifdef _WIN32
     const auto home = path("USERPROFILE");
@@ -163,7 +164,7 @@ void prepare(sdk::Invocation_context& call, const sdk::Structured_prepare_reques
     const auto reject = [&] { call.fail(sdk::Result_status::UNAVAILABLE, "opencode_authoring_unavailable"); };
     if (!context.launch_environment || context.account_context || context.profile_storage) return reject();
     std::error_code error;
-    const auto working_directory = fs::u8path(context.working_directory);
+    const auto working_directory = sdk::path_from_utf8(context.working_directory);
     if (!working_directory.is_absolute() || !fs::is_directory(working_directory, error) ||
         error || !fs::is_empty(working_directory, error) || error) return reject();
     const auto started = std::chrono::steady_clock::now();
