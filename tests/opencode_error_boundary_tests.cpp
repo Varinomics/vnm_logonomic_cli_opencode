@@ -9,7 +9,8 @@
 int main()
 {
     logonomic::cli_addon::test::Sentinel_exception_context context;
-    invoke(context);
+    opencode::Chat_provider chat;
+    invoke(context, chat);
     if (context.m_status != addon::Result_status::FAILED ||
         context.m_reason != "opencode_preparation_failed" ||
         context.m_message.find("private-exception-sentinel") != std::string::npos)
