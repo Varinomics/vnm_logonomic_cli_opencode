@@ -149,6 +149,7 @@ logonomic_cli_addon_add_package(opencode_package logonomic.cli.opencode OPENCODE
     PROJECT_LICENSE LICENSE
     ADAPTER opencode_adapter
     HELPERS opencode_helper opencode_launch_bridge
+    SESSION_CHAT_ASSET assets/session_chat_native_endpoint.mjs
     INDEX_ARGUMENTS
         --third-party "assets/opencode.svg" "notices/lobe_icons_mit.txt"
             "provenance/lobe_icons.json"
@@ -226,24 +227,24 @@ opencode_target(opencode_wake_adapter_tests)
 add_dependencies(opencode_wake_adapter_tests opencode_package)
 add_test(NAME opencode_wake_plugin_tests COMMAND "${OPENCODE_NODE_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/opencode_wake_plugin_tests.mjs"
-    "${CMAKE_CURRENT_SOURCE_DIR}/package/assets/logonomic_opencode_wake.mjs"
+    "${OPENCODE_PACKAGE_DIRECTORY}/assets/logonomic_opencode_wake.mjs"
     "$<TARGET_FILE:opencode_wake_adapter_tests>" "${OPENCODE_PACKAGE_DIRECTORY}")
 add_test(NAME opencode_tui_plugin_tests COMMAND "${OPENCODE_NODE_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/opencode_tui_plugin_tests.mjs"
-    "${CMAKE_CURRENT_SOURCE_DIR}/package/assets/logonomic_opencode_tui.mjs"
+    "${OPENCODE_PACKAGE_DIRECTORY}/assets/logonomic_opencode_tui.mjs"
     "$<TARGET_FILE:opencode_helper>" "$<TARGET_FILE:opencode_fake_vnmctl>"
     "$<TARGET_FILE:opencode_reply_evidence_tests>" "${OPENCODE_PACKAGE_DIRECTORY}")
 add_test(NAME opencode_managed_plugin_import COMMAND "${OPENCODE_NODE_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/opencode_managed_plugin_import.mjs"
-    "${CMAKE_CURRENT_SOURCE_DIR}/package")
+    "${OPENCODE_PACKAGE_DIRECTORY}")
 add_test(NAME opencode_plugin_tests COMMAND "${OPENCODE_NODE_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/opencode_plugin_tests.mjs"
-    "${CMAKE_CURRENT_SOURCE_DIR}/package/assets/logonomic_opencode_plugin.mjs"
+    "${OPENCODE_PACKAGE_DIRECTORY}/assets/logonomic_opencode_plugin.mjs"
     "$<TARGET_FILE:opencode_helper>" "$<TARGET_FILE:opencode_fake_vnmctl>"
     "$<TARGET_FILE:opencode_reply_evidence_tests>" "${OPENCODE_PACKAGE_DIRECTORY}")
 add_test(NAME opencode_context_plugin_tests COMMAND "${OPENCODE_NODE_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/opencode_context_plugin_tests.mjs"
-    "${CMAKE_CURRENT_SOURCE_DIR}/package/assets/logonomic_opencode_plugin.mjs"
+    "${OPENCODE_PACKAGE_DIRECTORY}/assets/logonomic_opencode_plugin.mjs"
     "$<TARGET_FILE:opencode_helper>" "$<TARGET_FILE:opencode_fake_vnmctl>")
 add_test(NAME opencode_helper_tests COMMAND "${OPENCODE_NODE_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/opencode_helper_tests.mjs"
@@ -253,7 +254,7 @@ add_test(NAME opencode_helper_cancellation_tests COMMAND "${OPENCODE_NODE_EXECUT
     "$<TARGET_FILE:opencode_helper>" "$<TARGET_FILE:opencode_fake_vnmctl>")
 add_test(NAME opencode_plugin_disposal_tests COMMAND "${OPENCODE_NODE_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/opencode_plugin_disposal_tests.mjs"
-    "${CMAKE_CURRENT_SOURCE_DIR}/package/assets/logonomic_opencode_plugin.mjs"
+    "${OPENCODE_PACKAGE_DIRECTORY}/assets/logonomic_opencode_plugin.mjs"
     "$<TARGET_FILE:opencode_helper>" "$<TARGET_FILE:opencode_fake_vnmctl>")
 set_tests_properties(opencode_plugin_disposal_tests PROPERTIES TIMEOUT 125)
 add_test(NAME opencode_package_validation COMMAND logonomic_cli_addon_validate

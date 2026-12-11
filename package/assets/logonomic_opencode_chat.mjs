@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto"
 import { open } from "node:fs/promises"
 import { basename, isAbsolute } from "node:path"
+import { native_chat_record_changes } from "./session_chat_native_endpoint.mjs"
 
 const max_state_bytes = 8 * 1024 * 1024
 const max_resource_bytes = 64 * 1024 * 1024
@@ -199,27 +200,11 @@ class Rich_view {
       changes.push({ kind: "request_remove", id })
       this.native_requests.delete(id)
     }
-    const next = new Map()
-    for (let index = 0; index < next_records.length; ++index) {
-      const item = next_records[index]
-      const prior = this.records.get(item.id)
-      item.revision = prior?.revision ?? 1
-      const after_id = index ? next_records[index - 1].id : ""
-      const moved = this.order[this.order.indexOf(item.id) - 1] !== (after_id || undefined)
-      if (!prior || moved || JSON.stringify(item) !== JSON.stringify(prior)) {
-        if (prior) item.revision = prior.revision + 1
-        const old_shape = prior && { ...prior, text: "", revision: 0 }
-        const new_shape = { ...item, text: "", revision: 0 }
-        const delta = prior && item.text.startsWith(prior.text) ? item.text.slice(prior.text.length) : ""
-        if (!moved && delta && Buffer.byteLength(delta, "utf8") <= 16384 && JSON.stringify(old_shape) === JSON.stringify(new_shape)) {
-          changes.push({ kind: "append_text", id: item.id, text: delta, revision: item.revision })
-        } else changes.push({ kind: "upsert", record: item, after_id })
-      }
-      next.set(item.id, item)
-    }
+    const projected = native_chat_record_changes(next_records, this.records, this.order)
+    changes.push(...projected.changes)
     for (const request of next_requests) if (JSON.stringify(this.requests.get(request.id)) !== JSON.stringify(request)) changes.push({ kind: "request_upsert", request })
-    this.records = next
-    this.order = next_records.map((entry) => entry.id)
+    this.records = projected.records
+    this.order = projected.order
     this.requests = new Map(next_requests.map((entry) => [entry.id, entry]))
     const changed_state = JSON.stringify(this.state) !== JSON.stringify(state)
     this.state = state
