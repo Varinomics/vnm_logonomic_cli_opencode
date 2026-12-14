@@ -7,7 +7,9 @@
 #include <logonomic_cli_addon/ids.h>
 #include <logonomic_cli_addon/json.h>
 #include <logonomic_cli_addon/limits.h>
+#include <logonomic_cli_addon/package_validator.h>
 #include <logonomic_cli_addon/profile_storage.h>
+#include <logonomic_cli_addon/session_chat.h>
 #include <logonomic_cli_addon/session_contracts.h>
 
 #include <algorithm>
@@ -129,6 +131,15 @@ void adapter_tests(const fs::path& package, const fs::path& root)
     addon::Contract_failure failure;
     require(host.start(&failure), "real package adapter starts");
     const auto capabilities = host.live_capabilities();
+    const addon::Capability_pair chat{addon::k_session_chat_capability_id, addon::k_session_chat_version};
+    require(std::ranges::find(capabilities, chat) != capabilities.end(),
+        "packaged chat declaration and live handshake agree");
+    const auto& sidecars = host.package()->sidecars;
+    const auto declaration = std::ranges::find(sidecars, chat, &addon::Capability_sidecar::pair);
+    require(declaration != sidecars.end(), "missing packaged session-chat declaration");
+    if (!addon::decode_session_chat_declaration(declaration->payload, &failure)) {
+        throw std::runtime_error("session-chat: " + failure.reason_code + ": " + failure.detail);
+    }
     require(std::any_of(capabilities.begin(), capabilities.end(), [](const auto& capability) {
             return capability.capability_id == addon::k_interactive_initial_prompt_capability_id &&
                 capability.version == addon::k_interactive_initial_prompt_version;
