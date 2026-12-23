@@ -62,7 +62,7 @@ function projection(connection) {
 }
 
 async function legacy_contract() {
-  let snapshots = 0, current_revert, fail_prompt = false
+  let snapshots = 0, current_revert, fail_prompt = false, busy = false
   const prompts = [], decisions = []
   const native_rows = [{ info: { id: "msg_10", role: "assistant", parentID: "user_01", sessionID: "ses_primary", time: { created: 1 } },
     parts: [{ id: "part_1", type: "text", text: "Native **prefix**", sessionID: "ses_primary", messageID: "msg_10" },
@@ -71,7 +71,7 @@ async function legacy_contract() {
   const client = { session: {
     messages: async () => { ++snapshots; return { data: structuredClone(native_rows) } },
     get: async ({ path }) => ({ data: { id: path.id, ...(current_revert ? { revert: current_revert } : {}) } }),
-    status: async () => ({ data: {} }),
+    status: async () => ({ data: busy ? { ses_primary: { type: "busy" } } : {} }),
     promptAsync: async request => { prompts.push(request); if (fail_prompt) throw new Error("native ACK lost"); return {} },
   }, postSessionIdPermissionsPermissionId: async request => { decisions.push(request); return { data: true } } }
   const registration = join(root, "legacy.json"), native = await create_session_wake(client, registration)
@@ -87,7 +87,8 @@ async function legacy_contract() {
     assert.equal((await watch.next()).result.conversation_id, "ses_primary")
     const view = projection(watch)
     await view.until(({ records }) => records.size === 2)
-    assert.equal(view.state.history_coverage, "retained_window")
+    assert.equal(view.state.history_complete, true)
+    assert.equal(view.state.history_coverage, "complete")
     assert.equal(view.state.features.find(item => item.id === "widgets").available, false,
       "the injected original SDK cannot advertise its newer sibling's Apps client")
     // Full Part.Updated establishes the prefix; subsequent native deltas need
@@ -117,6 +118,11 @@ async function legacy_contract() {
     const input = { stream_id: id(1), operation_id: id(4), inputs: [{ kind: "text", text: "Keep **typed** input" }] }
     assert.equal((await send(binding, "chat-submit", input)).result.disposition, "accepted")
     assert.deepEqual(prompts[0].body, { agent: "plan", model: { providerID: "source", modelID: "native" }, variant: "careful", parts: [{ type: "text", text: input.inputs[0].text }] })
+    busy = true
+    const early = (await send(binding, "chat-submit", { ...input, operation_id: id(6) })).result
+    assert.equal(early.disposition, "rejected")
+    assert.equal(early.reason, "native_turn_busy")
+    busy = false
     fail_prompt = true
     const lost = { ...input, operation_id: id(5) }
     assert.equal((await send(binding, "chat-submit", lost)).result.disposition, "uncertain")

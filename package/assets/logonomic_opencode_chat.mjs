@@ -6,6 +6,7 @@ import { native_chat_record_changes } from "./session_chat_native_endpoint.mjs"
 const max_state_bytes = 8 * 1024 * 1024
 const max_resource_bytes = 64 * 1024 * 1024
 const max_data_bytes = 16384
+const history_window = 200
 const identity = (value) => typeof value === "string" && value.length > 0 && value.length <= 256 && !/[\x00-\x20]/.test(value)
 const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value)
 const copy = (value) => JSON.parse(JSON.stringify(value))
@@ -368,7 +369,7 @@ export function create_legacy_chat(client, native) {
         feature("form", false, "native_plugin_client_has_no_form_route"),
         feature("widgets", false, "native_plugin_client_has_no_mcp_app_route"))
       view.publish(native_records(view), native_requests(view), {
-        history_complete: false, history_coverage: "retained_window", features,
+        history_complete: true, history_coverage: view.history_coverage, features,
         input_available: Boolean(native.context(view.session_id)),
         ...(!native.context(view.session_id) ? { input_reason: "native_turn_context_unavailable" } : {}),
       }, reset)
@@ -444,13 +445,14 @@ export function create_legacy_chat(client, native) {
       owner.views.set(view.id, view)
       try {
         const [response, selected] = await Promise.all([
-          client.session.messages({ path: { id: view.session_id }, query: { limit: 200 }, throwOnError: true }),
+          client.session.messages({ path: { id: view.session_id }, query: { limit: history_window }, throwOnError: true }),
           client.session.get({ path: { id: view.session_id }, throwOnError: true }),
         ])
         if (view.closed || lost || response.error || !Array.isArray(response.data) || bytes(response.data) > max_state_bytes ||
             selected.error || selected.data?.id !== view.session_id || selected.data.parentID) { view.close(); return }
         if (!reverts.has(view.session_id)) reverts.set(view.session_id, copy(selected.data.revert ?? null))
         view.rows = merge_live(response.data, view.session_id)
+        view.history_coverage = response.data.length < history_window ? "complete" : "retained_window"
         view.loading = false
       } catch { view.close(); return }
       view.submit = async (request, signal, mark) => {
@@ -462,8 +464,9 @@ export function create_legacy_chat(client, native) {
           client.session.status({ signal, throwOnError: true }),
         ])
         if (view.closed || native.generation(view.session_id) !== generation || session.error || session.data?.id !== view.session_id || session.data.parentID || status.error ||
-            (status.data?.[view.session_id]?.type ?? "idle") !== "idle" ||
             [...pending.values()].some((item) => item.sessionID === view.session_id)) return view.response(rejected("native_state_changed"))
+        // OpenCode ends a turn shortly after its last answer is complete.
+        if ((status.data?.[view.session_id]?.type ?? "idle") !== "idle") return view.response(rejected("native_turn_busy"))
         let parts
         try { parts = await native_inputs(request.inputs, signal) }
         catch (error) { return view.response(rejected(error?.message?.startsWith("native_input_") ? error.message : "native_input_unavailable")) }
@@ -666,7 +669,7 @@ export function create_tui_chat(context, selection) {
         feature("approval", typeof data.session.permission?.list === "function" && typeof client.permission?.reply === "function"),
         feature("form", typeof data.session.form?.list === "function" && typeof client.session.form?.reply === "function" && typeof client.session.form?.cancel === "function"),
         feature("widgets", apps(selected.location), "native_mcp_apps_disabled_or_unavailable"))
-      const state = { history_complete: false, history_coverage: "retained_window", features,
+      const state = { history_complete: !loading, history_coverage: "retained_window", features,
         input_available: typeof client.session.prompt === "function", ...(!client.session.prompt ? { input_reason: "native_prompt_unavailable" } : {}) }
       if (reset) view.reset()
       const content = records(view, rows, selected)
