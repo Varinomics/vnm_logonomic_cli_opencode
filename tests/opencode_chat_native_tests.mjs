@@ -66,7 +66,8 @@ async function legacy_contract() {
   const prompts = [], decisions = []
   const native_rows = [{ info: { id: "msg_10", role: "assistant", parentID: "user_01", sessionID: "ses_primary", time: { created: 1 } },
     parts: [{ id: "part_1", type: "text", text: "Native **prefix**", sessionID: "ses_primary", messageID: "msg_10" },
-      { id: "part_2", type: "reasoning", text: "A separate thought", sessionID: "ses_primary", messageID: "msg_10" }] }]
+      { id: "part_2", type: "reasoning", text: "A separate thought", sessionID: "ses_primary", messageID: "msg_10" },
+      { id: "part_3", type: "step-finish", reason: "stop", sessionID: "ses_primary", messageID: "msg_10" }] }]
   const client = { session: {
     messages: async () => { ++snapshots; return { data: structuredClone(native_rows) } },
     get: async ({ path }) => ({ data: { id: path.id, ...(current_revert ? { revert: current_revert } : {}) } }),

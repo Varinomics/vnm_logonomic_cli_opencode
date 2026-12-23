@@ -323,6 +323,8 @@ export function create_legacy_chat(client, native) {
         if (part.type === "text" || part.type === "reasoning") return [view.data(record(message, part.id,
           part.type === "text" ? "markdown" : "reasoning", part.text, { state }), part.metadata ? { metadata: part.metadata } : {})]
         if (part.type === "file") return [view.media(message, part.id, part.url, part.mime, part.filename)]
+        // The bounds of one model call within a turn are no content of the conversation.
+        if (part.type === "step-start" || part.type === "step-finish") return []
         if (part.type !== "tool") return [view.data(record(message, part.id, "tool_result", "", { label: label(part.type) }), part)]
         const call = view.data(record(message, `${part.id}:call`, "tool_call", "", { label: label(part.tool), tool_call_id: part.callID,
           state: part.state.status === "error" ? "failed" : part.state.status === "completed" ? "completed" : "in_progress" }), { input: part.state.input, metadata: part.state.metadata ?? {} })
