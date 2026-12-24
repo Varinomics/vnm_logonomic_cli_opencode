@@ -296,6 +296,25 @@ bool uses_tui_plugin(std::string_view version)
     return addon::is_semantic_version(version) && major != "0" && major != "1";
 }
 
+fs::path home_directory(const Environment& environment)
+{
+#ifdef _WIN32
+    return addon::path_from_utf8(addon::environment_value(environment, "USERPROFILE"));
+#else
+    return addon::path_from_utf8(addon::environment_value(environment, "HOME"));
+#endif
+}
+
+fs::path opencode_directory(
+    const Environment& environment, std::string_view variable, const fs::path& fallback)
+{
+    auto directory = addon::path_from_utf8(addon::environment_value(environment, variable));
+    if (directory.empty()) {
+        directory = home_directory(environment) / fallback;
+    }
+    return directory.is_absolute() ? directory / "opencode" : fs::path{};
+}
+
 std::optional<std::vector<std::string>> tui_invocation(
     const addon::Launcher_request&  launcher,
     const std::vector<std::string>& launcher_argv,
@@ -614,7 +633,7 @@ std::optional<Verified_launch> verified_launch(
     const addon::Launcher_request& launcher, const std::vector<std::string>& launcher_argv,
     const addon::Json_value& effective_environment, std::string_view working_directory,
     bool delegated, addon::Invocation_context& context, std::chrono::steady_clock::time_point started,
-    bool probe_native_image)
+    bool probe_native_image, bool* is_too_old)
 {
     auto command = recognize_launcher(launcher.script_body, launcher.runner_key);
     if (!command || !command->prefix_arguments.empty() || launcher_argv.empty()) return std::nullopt;
@@ -808,9 +827,11 @@ std::optional<Verified_launch> verified_launch(
         append(addon::file_time_ticks_text(identities[index].second));
     }
     const auto cache_key = addon::to_hex(digest.finish());
+    const auto has_contract = [&](const std::string& version) {
+        return addon::version_is_at_least(version, 1, 18, delegated ? 25 : 11);
+    };
     const auto accepts_version = [&](const std::string& version) {
-        return (package_version.empty() || version == package_version) &&
-            addon::version_is_at_least(version, 1, 18, delegated ? 25 : 11);
+        return (package_version.empty() || version == package_version) && has_contract(version);
     };
     const auto result = [&](const std::string& version) {
         return Verified_launch{
@@ -839,6 +860,7 @@ std::optional<Verified_launch> verified_launch(
         if (fs::last_write_time(files[index], error) != identities[index].second || error) return std::nullopt;
     }
     const auto version = parse_version_output(output->output, output->errors);
+    if (is_too_old) *is_too_old = addon::is_semantic_version(version) && !has_contract(version);
     if (!accepts_version(version)) {
         return std::nullopt;
     }

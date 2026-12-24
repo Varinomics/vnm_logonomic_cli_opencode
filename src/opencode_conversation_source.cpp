@@ -52,23 +52,10 @@ std::optional<std::string> prepare_conversation_source(const addon::Launcher_req
         }
     }
     if (!database.is_absolute()) {
-        const auto xdg = addon::environment_value(environment, "XDG_DATA_HOME");
-        auto data = addon::path_from_utf8(xdg);
-        if (xdg.empty()) {
-#ifdef _WIN32
-            const auto home = addon::environment_value(environment, "USERPROFILE");
-#else
-            const auto home = addon::environment_value(environment, "HOME");
-#endif
-            if (home.empty()) {
-                return {};
-            }
-            data = addon::path_from_utf8(home) / ".local" / "share";
-        }
-        if (!data.is_absolute()) {
+        const auto data = opencode_directory(environment, "XDG_DATA_HOME", ".local/share");
+        if (data.empty()) {
             return {};
         }
-        data /= "opencode";
         database = data / (database.empty() ? fs::path("opencode.db") : database);
     }
     const auto path = addon::path_to_utf8(database.lexically_normal());

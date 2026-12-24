@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto"
 import { open } from "node:fs/promises"
 import { basename, isAbsolute } from "node:path"
-import { native_chat_record_changes } from "./session_chat_native_endpoint.mjs"
+import { native_chat_record_changes, native_error_sentence } from "./session_chat_native_endpoint.mjs"
 
 const max_state_bytes = 8 * 1024 * 1024
 const max_resource_bytes = 64 * 1024 * 1024
@@ -25,6 +25,20 @@ const label = (value) => {
   }
   return result
 }
+
+// Whether OpenCode's error of an answer says that the provider did not take the
+// key, or that there is none. A 403 does not, since providers also object to a
+// message with it. Google answers 400 and names the reason in the body. For a
+// sign-in that could not be renewed, OpenCode has only a sentence.
+function key_refused({ name, data }) {
+  if (data?.statusCode === 401 || !data?.statusCode && name === "ProviderAuthError") return true
+  if (!data?.statusCode && /token refresh failed\b.*\b40[013]\b/i.test(data?.message)) return true
+  try { return JSON.parse(data.responseBody).error.details.some(({ reason }) => reason === "API_KEY_INVALID") }
+  catch { return false }
+}
+
+// OpenCode's own message is no more than the status when the provider has none.
+const error_sentence = ({ name, data }) => native_error_sentence([data?.responseBody, data?.message]) ?? name
 
 async function native_inputs(inputs, signal) {
   const result = []
@@ -64,6 +78,9 @@ function record(message, suffix, kind, text = "", extra = {}) {
     turn_id: message.turn_id ?? "", role: message.role ?? message.type ?? "assistant", phase: "unknown",
     kind, state: "completed", revision: 1, label: "", text, tool_call_id: "", data: {}, ...extra }
 }
+
+const error_record = (message, error) =>
+  record({ ...message, role: "system" }, "error", "text", error_sentence(error), { state: "failed" })
 
 function schema_form(form) {
   const schema = { type: "object", properties: {}, additionalProperties: false }
@@ -281,6 +298,11 @@ export function create_legacy_chat(client, native) {
   let lost = false
 
   const root = (id) => native.sessions().includes(id)
+  // Nobody can sign in to a confined program or give it another key.
+  const needs_sign_in = (view) => native.confined &&
+    view.rows.some(({ info }) => info.error && key_refused(info.error))
+  // OpenCode reports errors in its terminal, which nobody sees when it is confined.
+  const reported = (error) => native.confined && error && error.name !== "MessageAbortedError" && !key_refused(error)
   function observed_session(id) {
     let rows = observed.get(id)
     if (!rows) {
@@ -296,6 +318,7 @@ export function create_legacy_chat(client, native) {
       const current = result.get(message_id) ?? { info: observed.info, parts: [] }
       if (!current.info && !observed.info) continue
       if (observed.info) current.info = copy(observed.info)
+      current.failure = observed.failure
       const parts = new Map(current.parts.map((part) => [part.id, part]))
       for (const [part_id, part] of observed.parts) {
         if (part === null) parts.delete(part_id)
@@ -309,7 +332,7 @@ export function create_legacy_chat(client, native) {
   }
   function native_records(view) {
     const revert = reverts.get(view.session_id)
-    return view.rows.flatMap(({ info, parts }) => {
+    return view.rows.flatMap(({ info, parts, failure }) => {
       if (revert) {
         if (info.id > revert.messageID || info.id === revert.messageID && !revert.partID) return []
         if (info.id === revert.messageID) {
@@ -319,7 +342,12 @@ export function create_legacy_chat(client, native) {
         }
       }
       const message = { id: info.id, role: info.role, turn_id: info.role === "assistant" ? info.parentID ?? "" : info.id }
+      const error = info.error ?? failure
+      const notice = reported(error) ? [error_record(message, error)] : []
       return parts.flatMap((part) => {
+        // Text for the model alone: a note of the host, or OpenCode's own
+        // account of an attached file. OpenCode does not show it either.
+        if (part.type === "text" && part.synthetic) return []
         const state = info.error ? "failed" : part.time?.end || info.time?.completed ? "completed" : info.role === "assistant" ? "in_progress" : "completed"
         if (part.type === "text" || part.type === "reasoning") return [view.data(record(message, part.id,
           part.type === "text" ? "markdown" : "reasoning", part.text, { state }), part.metadata ? { metadata: part.metadata } : {})]
@@ -337,7 +365,7 @@ export function create_legacy_chat(client, native) {
             `${part.id}:file:${index}`, attachment.url, attachment.mime, attachment.filename))
         }
         return result
-      })
+      }).concat(notice)
     })
   }
   function native_requests(view) {
@@ -370,8 +398,9 @@ export function create_legacy_chat(client, native) {
         feature("widgets", false, "native_plugin_client_has_no_mcp_app_route"))
       view.publish(native_records(view), native_requests(view), {
         history_complete: true, history_coverage: view.history_coverage, features,
-        input_available: Boolean(native.context(view.session_id)),
-        ...(!native.context(view.session_id) ? { input_reason: "native_turn_context_unavailable" } : {}),
+        ...(needs_sign_in(view) ? { input_available: false, input_reason: "sign_in_required" }
+          : native.context(view.session_id) ? { input_available: true }
+          : { input_available: false, input_reason: "native_turn_context_unavailable" }),
       }, reset)
     } catch (error) {
       if (!reset && error?.message === "native_chat_resource_capacity") { capture(view, true); return }
@@ -396,6 +425,13 @@ export function create_legacy_chat(client, native) {
       const revert = copy(value.info.revert ?? null)
       reset = JSON.stringify(reverts.get(id) ?? null) !== JSON.stringify(revert)
       reverts.set(id, revert)
+    }
+    if (event.type === "session.error" && reported(value.error)) {
+      // An answer carries its own error. A message that never gets one, for
+      // example because OpenCode does not know the model, has only this event,
+      // and a stack trace in a second one.
+      const last = [...observed.get(id)?.values() ?? []].findLast((row) => row.info && !row.removed)
+      if (last?.info.role === "user") last.failure ??= copy(value.error)
     }
     const message_id = value.info?.role ? value.info.id : value.part?.messageID ?? value.messageID
     if (identity(message_id) && event.type.startsWith("message.")) {
@@ -432,7 +468,11 @@ export function create_legacy_chat(client, native) {
   }
   return {
     views: owner.views,
-    list() {
+    async list() {
+      try {
+        const reason = await native.ensure_conversation()
+        if (reason) return { available: false, reason }
+      } catch { return { available: false, reason: "native_session_creation_failed" } }
       const id = native.selected() ?? native.sessions()[0]
       return root(id) && !lost ? { available: true, candidates: [{ id, title: "" }], more: false, cursor: "" }
         : { available: false, reason: "native_session_source_unavailable" }
@@ -459,6 +499,7 @@ export function create_legacy_chat(client, native) {
         const context = native.context(view.session_id)
         const generation = native.generation(view.session_id)
         if (view.closed || !root(view.session_id) || !context) return view.response(unavailable("native_turn_context_unavailable"))
+        if (needs_sign_in(view)) return view.response(unavailable("sign_in_required"))
         const [session, status] = await Promise.all([
           client.session.get({ path: { id: view.session_id }, signal, throwOnError: true }),
           client.session.status({ signal, throwOnError: true }),
@@ -472,6 +513,7 @@ export function create_legacy_chat(client, native) {
         catch (error) { return view.response(rejected(error?.message?.startsWith("native_input_") ? error.message : "native_input_unavailable")) }
         if (view.closed || native.generation(view.session_id) !== generation || !root(view.session_id))
           return view.response(unavailable("native_state_changed"))
+        if (request.note) parts.unshift({ type: "text", text: request.note, synthetic: true })
         mark()
         const result = await client.session.promptAsync({ path: { id: view.session_id }, body: { ...context, parts }, signal, throwOnError: true })
         return view.response(result.error ? { disposition: "uncertain", reason: "native_prompt_receipt_invalid" } : accepted(request.operation_id))
@@ -587,6 +629,8 @@ export function create_tui_chat(context, selection) {
       const row = copy(original)
       if (!identity(row.id)) throw new Error("native_message_identity")
       row.role = row.type === "assistant" ? "assistant" : row.type === "user" ? "user" : "system"
+      // The end of a turn.
+      if (row.type === "idle") return []
       if (row.type !== "assistant") {
         const result = []
         if (typeof row.text === "string") result.push(record(row, "text", "markdown", row.text))
@@ -704,6 +748,8 @@ export function create_tui_chat(context, selection) {
       owner.views.set(view.id, view)
       view.submit = async (request, signal, mark) => {
         if (view.closed || !session(view.session_id)) return view.response(unavailable("native_session_unavailable"))
+        // The prompt is one text, in which a note would be the person's words.
+        if (request.note) return view.response(rejected("native_note_unavailable"))
         let parts
         try { parts = await native_inputs(request.inputs, signal) }
         catch (error) { return view.response(rejected(error?.message?.startsWith("native_input_") ? error.message : "native_input_unavailable")) }

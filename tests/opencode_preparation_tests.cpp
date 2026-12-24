@@ -1,5 +1,6 @@
-#include "opencode_preparation.h"
+#include "opencode_confinement.h"
 #include "opencode_conversation.h"
+#include "opencode_preparation.h"
 
 #include <logonomic_cli_addon/host_simulator.h>
 #include <logonomic_cli_addon/capability_ids.h>
@@ -109,6 +110,116 @@ void instruction_tests(const fs::path& root)
         corruption_rejected = true;
     }
     require(corruption_rejected, "corrupted prior instruction is not silently overwritten");
+}
+
+void confinement_tests(const fs::path& root)
+{
+    // Oracle: tool-confinement@1; what OpenCode does with this configuration is
+    // shown by a native conversation, not here.
+    const auto write = [&](const char* name, std::string_view content) {
+        const auto file = root / "person" / name;
+        fs::create_directories(file.parent_path());
+        std::ofstream(file, std::ios::binary) << content;
+    };
+    write("config/opencode/opencode.json", R"({"model": "old/old", "theme": "own", "default_agent": "plan",
+        "provider": {"local": {"options": {"baseURL": "http://127.0.0.1:8080/v1"}}}})");
+    write("config/opencode/opencode.jsonc", R"({
+        // The person's own settings.
+        "model": "local/small", "instructions": ["own.md"], "plugin": ["own"], "permission": {"*": "allow"},
+        "mcp": {"own": {"type": "local", "command": ["own"]}}, "disabled_providers": ["other"],
+        "agent": {"plan": {"model": "local/careful", "variant": "high", "permission": {"*": "allow"}}, "build": {}},
+        "provider": {"local": {"options": {"apiKey": "{env:LOCAL_KEY}", "note": "{file:keys/note.txt}"}}},})");
+    write("state/opencode/model.json",
+        R"({"recent": [{"providerID": "hosted", "modelID": "large"}, {"modelID": "lost"}], "variant": {"hosted/large": "low"}})");
+    write("cache/opencode/models.json",
+        R"({"hosted": {"id": "hosted", "env": ["HOSTED_KEY"]}, "other": {"id": "other", "env": ["OTHER_KEY"]}})");
+    write("data/opencode/auth.json", R"({"hosted": {"type": "api", "key": "invented"}})");
+    addon::Prepare_request request;
+    request.title_instruction  = "You help in a workshop.";
+    request.launch_environment =
+        addon::Launch_environment{addon::host_platform_id(), addon::Json_value::object(), std::nullopt};
+    for (const auto& [name, folder] : {std::pair{"XDG_CONFIG_HOME", "config"}, std::pair{"XDG_STATE_HOME", "state"},
+             std::pair{"XDG_CACHE_HOME", "cache"}, std::pair{"XDG_DATA_HOME", "data"}})
+    {
+        request.launch_environment->effective_environment.set(name, addon::Json_value(path_text(root / "person" / folder)));
+    }
+    request.tool_confinement   = addon::Tool_confinement_request{path_text(root / "private"), path_text(root / "conversation"),
+        {"workshop", {path_text(root / "control_mcp")}, {"find_parts", "propose_order"}}};
+
+    const auto person     = opencode::persons_choice(request);
+    const auto config     = opencode::confined_config(request, person);
+    const auto permission = config.find("permission")->as_object();
+    require(permission.size() == 3 && permission[0].name == "*" && permission[0].value.as_string() == "deny" &&
+        permission[1].name == "workshop_find_parts" && permission[1].value.as_string() == "allow" &&
+        permission[2].name == "workshop_propose_order", "everything is denied before the host's tools are allowed");
+    const auto agent = config.find("default_agent")->as_string();
+    require(*config.find("agent")->find(agent)->find("permission") == *config.find("permission") &&
+        config.find("agent")->find(agent)->find("prompt")->as_string() == request.title_instruction,
+        "the only agent has the same permissions and the host's instruction");
+    require(config.find("agent")->as_object().size() == 1 && config.find("mcp")->as_object().size() == 1 &&
+        !config.find("instructions") && !config.find("plugin") && !config.find("theme"),
+        "nothing else of the person's settings takes effect");
+    const auto* const options = config.find("provider")->find("local")->find("options");
+    const auto        note    = (root / "person/config/opencode/keys/note.txt").generic_u8string();
+    require(config.find("model")->as_string() == "local/small" && config.find("disabled_providers") &&
+        config.find("agent")->find(agent)->find("model")->as_string() == "local/careful" &&
+        config.find("agent")->find(agent)->find("variant")->as_string() == "high" &&
+        options->find("baseURL") && options->find("apiKey")->as_string() == "{env:LOCAL_KEY}" &&
+        options->find("note")->as_string() == "{file:" + std::string(note.begin(), note.end()) + '}',
+        "the person's settings decide about the model and its provider");
+    const auto conversation = opencode::confined_conversation(person);
+    require(conversation.find("recent")->as_array().size() == 1 &&
+        conversation.find("variants")->find("hosted/large")->as_string() == "low",
+        "the models that were used last are known where the choice is made");
+    require(person.environment_names == std::vector<std::string>{"LOCAL_KEY", "HOSTED_KEY"},
+        "the host learns which variables can hold a key");
+
+    addon::Launch_patch patch;
+    opencode::confine_environment(patch, request);
+    const auto folder = [&](const char* name) {
+        const auto entry = std::ranges::find(patch.set, name, &std::pair<std::string, std::string>::first);
+        return entry == patch.set.end() ? fs::path{} : native_path(entry->second);
+    };
+    for (const auto* name : {"XDG_CONFIG_HOME", "XDG_CACHE_HOME"}) {
+        require(folder(name).parent_path() == root / "private", "what OpenCode needs to start again is kept");
+    }
+    for (const auto* name : {"XDG_DATA_HOME", "XDG_STATE_HOME", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
+             "TEMP", "TMP", "TMPDIR"})
+    {
+        require(folder(name).parent_path() == root / "conversation", "what OpenCode records can be deleted");
+    }
+    opencode::prepare_directories(request);
+    opencode::forgo_plugin_package(request, "1.18.33");
+    require(fs::is_directory(folder("TEMP")) &&
+        fs::is_directory(folder("XDG_CONFIG_HOME") / "opencode" / "node_modules") &&
+        fs::is_regular_file(folder("XDG_CONFIG_HOME") / "opencode" / "package-lock.json"),
+        "OpenCode has a temporary directory and nothing to install");
+
+    const auto read = [](const fs::path& file) {
+        std::ifstream stream(file, std::ios::binary);
+        return std::string{std::istreambuf_iterator<char>(stream), {}};
+    };
+    const auto sign_ins = folder("XDG_DATA_HOME") / "opencode" / "auth.json";
+    require(opencode::take_over_sign_in(request, person) && opencode::take_over_sign_in(request, person) &&
+        read(sign_ins) == read(person.sign_ins), "a second start finds the sign-ins as well");
+    std::ofstream(sign_ins, std::ios::binary) << "renewed";
+    fs::remove_all(root / "conversation");
+    require(read(person.sign_ins) == "renewed", "a renewed sign-in is the person's, whatever becomes of the conversation");
+
+    const auto refusal = [&](std::string command, const char* version = "1.18.33") {
+        request.launcher.script_body = std::move(command);
+        return opencode::confinement_refusal(request, opencode::Verified_launch{{"opencode"}, version, {}}, person);
+    };
+    require(!refusal("opencode"), "a verified plain command is confined");
+    require(refusal("opencode --agent build") == addon::reason::k_tool_confinement_launcher_refused,
+        "a command that could select another agent is refused");
+    require(opencode::confinement_refusal(request, std::nullopt, person) == addon::reason::k_tool_confinement_unavailable,
+        "a program that could not be identified is refused");
+    require(refusal("opencode", "2.6.7") == addon::reason::k_tool_confinement_unavailable,
+        "a program that keeps the sign-ins with the conversations is refused");
+    write("data/opencode/auth.json", R"({"https://example.test": {"type": "wellknown", "key": "KEY", "token": "invented"}})");
+    require(refusal("opencode") == addon::reason::k_tool_confinement_unavailable,
+        "a sign-in that brings a configuration with it is refused");
 }
 
 addon::Host_outcome invoke(addon::Host_simulator& host, const addon::Capability_pair& capability,
@@ -292,6 +403,7 @@ int main(int argc, char** argv)
     try {
         config_tests();
         instruction_tests(root);
+        confinement_tests(root);
         adapter_tests(native_path(argv[1]), root);
     }
     catch (const std::exception& error) {

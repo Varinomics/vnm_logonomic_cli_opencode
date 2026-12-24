@@ -4,10 +4,15 @@
 #include "logonomic_cli_addon/json.h"
 #include "logonomic_cli_addon/launch_preparation.h"
 
+#include <optional>
 #include <string>
 #include <string_view>
 
 namespace opencode {
+
+// OpenCode's configuration files may have comments and trailing commas.
+// Throws std::runtime_error for a comment without an end.
+std::optional<logonomic::cli_addon::Json_value> parse_jsonc(std::string_view text);
 
 struct Inline_config
 {

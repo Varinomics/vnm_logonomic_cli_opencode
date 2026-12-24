@@ -118,6 +118,21 @@ async function legacy_contract() {
     const input = { stream_id: id(1), operation_id: id(4), inputs: [{ kind: "text", text: "Keep **typed** input" }] }
     assert.equal((await send(binding, "chat-submit", input)).result.disposition, "accepted")
     assert.deepEqual(prompts[0].body, { agent: "plan", model: { providerID: "source", modelID: "native" }, variant: "careful", parts: [{ type: "text", text: input.inputs[0].text }] })
+    event("message.updated", { info: { ...native_rows[0].info, error: { name: "APIError", data: { statusCode: 401 } } } })
+    const noted = { ...input, operation_id: id(7), note: "Order 3 was confirmed." }
+    assert.equal((await send(binding, "chat-submit", noted)).result.disposition, "accepted",
+      "a person can sign in again in the terminal after a refused key")
+    assert.deepEqual(prompts.pop().body.parts, [{ type: "text", text: noted.note, synthetic: true },
+      { type: "text", text: input.inputs[0].text }], "the model can tell the host's note from the person's text")
+    event("message.updated", { info: { id: "msg_11", role: "user", sessionID: "ses_primary", time: { created: 2 } } })
+    event("message.part.updated", { part: { id: "part_4", type: "text", text: noted.note, synthetic: true,
+      sessionID: "ses_primary", messageID: "msg_11" } })
+    event("message.part.updated", { part: { id: "part_5", type: "text", text: "And the next one?",
+      sessionID: "ses_primary", messageID: "msg_11" } })
+    await view.until(({ records }) => records.size === 3)
+    assert(![...view.records.values()].some(item => item.text === noted.note), "a note is no message of the person")
+    event("message.removed", { sessionID: "ses_primary", messageID: "msg_11" })
+    await view.until(({ records }) => records.size === 2)
     busy = true
     const early = (await send(binding, "chat-submit", { ...input, operation_id: id(6) })).result
     assert.equal(early.disposition, "rejected")
@@ -138,6 +153,126 @@ async function legacy_contract() {
     event("message.part.delta", { sessionID: "ses_primary", messageID: "unknown", partID: "missing-prefix", field: "text", delta: "unsafe overlap" })
     assert.equal((await watch.next()).unavailable, "native_session_source_unavailable",
       "an unobserved delta prefix cannot be guessed from a possibly newer HTTP snapshot")
+  } finally { watch?.socket.destroy(); await native.dispose() }
+}
+
+const providers = [
+  { id: "opencode", options: { apiKey: "public" }, models: { free: {} } },
+  { id: "local", options: {}, models: { scripted: {}, careful: { variants: { high: {} } } } },
+]
+
+async function confined_program(config, { recent = [], variants = {}, offered = providers } = {}) {
+  const created = [], prompts = []
+  const client = { session: {
+    create: async ({ body }) => { created.push(body); return { data: { id: "ses_confined", title: body.title } } },
+    messages: async () => ({ data: [] }),
+    get: async ({ path }) => ({ data: { id: path.id } }),
+    status: async () => ({ data: {} }),
+    promptAsync: async request => { prompts.push(request); return {} },
+  }, config: {
+    get: async () => ({ data: { agent: { assistant: {} }, ...config } }),
+    providers: async () => ({ data: { providers: offered, default: { opencode: "free", local: "scripted" } } }),
+  } }
+  const registration = join(root, "confined.json")
+  const native = await create_session_wake(client, registration, { agent: "assistant", recent, variants })
+  return { native, created, prompts, binding: JSON.parse(await readFile(registration, "utf8")) }
+}
+
+// The oracle is what OpenCode 1.18.33 takes in its terminal, in
+// packages/tui/src/context/local.tsx, except that nobody gets a model of its
+// maker unasked.
+async function confined_model() {
+  const model = (providerID, modelID) => ({ providerID, modelID })
+  const careful = model("local", "careful"), used = { "local/careful": "high", "local/scripted": "default" }
+  for (const [name, config, program, expected] of [
+    ["the configured one", { model: "local/scripted" }, { recent: [careful] }, { model: model("local", "scripted") }],
+    ["the agent's own", { model: "local/scripted", agent: { assistant: { model: "local/careful" } } }, {}, { model: careful }],
+    ["one that the provider may know", { model: "local/team/small" }, {}, { model: model("local", "team/small") }],
+    ["a configured one without a sign-in", { model: "hosted/large" }, { recent: [careful] }, undefined],
+    ["the last one that is offered", {}, { recent: [model("gone", "gone"), model("local", "gone"), careful], variants: used },
+      { model: careful, variant: "high" }],
+    ["no variant that is not offered", {}, { recent: [model("local", "scripted")], variants: used }, { model: model("local", "scripted") }],
+    ["one of the maker that was used last", {}, { recent: [model("opencode", "free")] }, { model: model("opencode", "free") }],
+    ["the default of a provider with a sign-in", {}, {}, { model: model("local", "scripted") }],
+    ["none when nothing is set up", {}, { offered: providers.slice(0, 1) }, undefined],
+  ]) {
+    const { native, created, prompts, binding } = await confined_program(config, program)
+    let watch
+    try {
+      const { result } = await send(binding, "chat-list", { limit: 32, cursor: "" })
+      assert.equal(result.reason ?? "", expected ? "" : "sign_in_required", name)
+      assert.equal(created.length, expected ? 1 : 0, name)
+      if (!expected) continue
+      watch = await open(binding, "chat-open", { stream_id: id(1), conversation_id: "ses_confined" })
+      await watch.next()
+      await send(binding, "chat-submit", { stream_id: id(1), operation_id: id(2), inputs: [{ kind: "text", text: "First" }] })
+      assert.deepEqual(prompts[0].body, { agent: "assistant", ...expected, parts: [{ type: "text", text: "First" }] }, name)
+    } finally { watch?.socket.destroy(); await native.dispose() }
+  }
+}
+
+// A program that nobody types into has its conversation before the first message.
+async function confined_contract() {
+  const { native, created, prompts, binding } = await confined_program({ model: "local/scripted" })
+  let watch
+  try {
+    const list = () => send(binding, "chat-list", { limit: 32, cursor: "" })
+    const listed = await Promise.all([list(), list()])
+    assert.deepEqual(listed.map(({ result }) => result.candidates[0].id), ["ses_confined", "ses_confined"])
+    assert.equal(created.length, 1, "repeated requests create one conversation")
+    native.event({ type: "session.created", properties: { info: { id: "ses_confined" } } })
+    watch = await open(binding, "chat-open", { stream_id: id(1), conversation_id: "ses_confined" })
+    assert.equal((await watch.next()).result.conversation_id, "ses_confined")
+    const input = { stream_id: id(1), operation_id: id(2), inputs: [{ kind: "text", text: "First" }] }
+    assert.equal((await send(binding, "chat-submit", input)).result.disposition, "accepted")
+
+    const view = projection(watch)
+    const answer = error => native.event({ type: "message.updated", properties: { info: {
+      id: "msg_1", role: "assistant", sessionID: "ses_confined", time: { created: 1 }, error } } })
+    const api_key_invalid = JSON.stringify({ error: { status: "INVALID_ARGUMENT", details: [{ reason: "API_KEY_INVALID" }] } })
+    const refusals = [{ name: "APIError", data: { statusCode: 401 } }, { name: "ProviderAuthError", data: { providerID: "local" } },
+      { name: "APIError", data: { statusCode: 400, responseBody: api_key_invalid } },
+      { name: "UnknownError", data: { message: "Token refresh failed: 401" } }]
+    for (const [index, refusal] of refusals.entries()) {
+      answer(refusal)
+      await view.until(({ state }) => !state.input_available && state.input_reason === "sign_in_required")
+      const next = await send(binding, "chat-submit", { ...input, operation_id: id(10 + index) })
+      assert.equal(next.result.reason, "sign_in_required")
+      answer()
+      await view.until(({ state }) => state.input_available)
+    }
+    answer({ name: "APIError", data: { statusCode: 403, responseBody: "The message was flagged." } })
+    assert.equal((await send(binding, "chat-submit", { ...input, operation_id: id(3) })).result.disposition, "accepted",
+      "an objection to one message is no refused key")
+    assert.equal(prompts.length, 2)
+
+    const last = () => [...view.records.values()].at(-1)
+    const notice = async text => {
+      if (last()?.text !== text) await view.until(() => last()?.text === text)
+      const { role, kind, state, data } = last()
+      assert.deepEqual({ role, kind, state, data }, { role: "system", kind: "text", state: "failed", data: {} })
+      assert.equal(view.state.input_available, true)
+    }
+    await notice("The message was flagged.")
+    for (const [error, text] of [
+      [{ name: "APIError", data: { statusCode: 404, message: "Not Found", metadata: { url: "https://models.example/v1?key=secret" },
+        responseBody: JSON.stringify({ error: { message: "The model `small` does not exist." } }) } }, "The model `small` does not exist."],
+      [{ name: "APIError", data: { statusCode: 502, message: "Bad Gateway", responseBody: "<html></html>" } }, "Bad Gateway"],
+      [{ name: "MessageOutputLengthError", data: {} }, "MessageOutputLengthError"],
+    ]) {
+      answer(error)
+      await notice(text)
+    }
+    answer({ name: "MessageAbortedError", data: { message: "Aborted" } })
+    await view.until(({ records }) => records.size === 0)
+
+    const session_error = message => native.event({ type: "session.error", properties: { sessionID: "ses_confined", error: { name: "UnknownError", data: { message } } } })
+    session_error("OpenCode shortens the conversation and goes on.")
+    native.event({ type: "message.updated", properties: { info: { id: "msg_2", role: "user", sessionID: "ses_confined", time: { created: 2 } } } })
+    session_error("Model not found: local/small.")
+    session_error("Error: Model not found\n    at prompt.ts:1")
+    await notice("Model not found: local/small.")
+    assert.equal(view.records.size, 1)
   } finally { watch?.socket.destroy(); await native.dispose() }
 }
 
@@ -241,6 +376,8 @@ async function tui_contract() {
     await writeFile(attachment, Buffer.from([1, 2, 3]))
     const input = { stream_id: id(20), operation_id: id(25), inputs: [{ kind: "text", text: "Explicitly selected original chat" },
       { kind: "image", path: attachment, mime_type: "image/png" }] }
+    assert.equal((await send(binding, "chat-submit", { ...input, operation_id: id(33), note: "Order 3 was confirmed." })).result.reason,
+      "native_note_unavailable", "a note never becomes part of the person's text")
     assert.equal((await send(binding, "chat-submit", input)).result.disposition, "accepted")
     assert.equal(prompts[0].sessionID, "ses_primary", "terminal selection cannot retarget held chat")
     assert.deepEqual(prompts[0].files, [{ uri: "data:image/png;base64,AQID", name: "native-image.png" }],
@@ -270,5 +407,5 @@ async function tui_contract() {
   }
 }
 
-try { await legacy_contract(); await tui_contract(); console.log("OpenCode native protocol fixtures passed (deterministic clients; no stock model turn).") }
+try { await legacy_contract(); await confined_model(); await confined_contract(); await tui_contract(); console.log("OpenCode native protocol fixtures passed (deterministic clients; no stock model turn).") }
 finally { await rm(root, { recursive: true, force: true }) }

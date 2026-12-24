@@ -4,7 +4,7 @@ import { create_legacy_chat } from "./logonomic_opencode_chat.mjs"
 
 const max_sessions = 128
 
-export async function create_session_wake(client, registration_file) {
+export async function create_session_wake(client, registration_file, conversation) {
   if (!registration_file || typeof client?.session?.promptAsync !== "function" ||
       typeof client?.session?.status !== "function" || typeof client?.session?.get !== "function") return
   const sessions = new Map()
@@ -65,7 +65,55 @@ export async function create_session_wake(client, registration_file) {
     return { available: true }
   }
 
+  // A confined program is not typed into, and OpenCode creates a session only
+  // with a message. Its conversation is therefore created when it is asked for.
+  // The title is given because OpenCode would ask the model for one.
+  let creation
+  async function create_conversation() {
+    const choice = await chosen_model()
+    if (!choice) return "sign_in_required"
+    const { data } = await client.session.create({ body: { title: conversation.agent }, throwOnError: true })
+    admit_root(data.id)
+    sessions.get(data.id).context = { agent: conversation.agent, ...choice }
+  }
+  // Returns why there is none.
+  async function ensure_conversation() {
+    if (!conversation || sessions.size) return
+    try { return await (creation ??= create_conversation()) }
+    finally { creation = undefined }
+  }
+
+  // The model that the person gets in OpenCode's own terminal, which makes this
+  // choice itself: the configured one, else the one that was used last.
+  async function chosen_model() {
+    const [config, { data: { providers, default: defaults } }] = await Promise.all([
+      client.config.get({ throwOnError: true }), client.config.providers({ throwOnError: true })])
+    const provider = (id) => providers.find((candidate) => candidate.id === id)
+    const offered = ({ providerID, modelID }) => provider(providerID)?.models[modelID]
+    const configured = config.data.agent[conversation.agent].model ?? config.data.model
+    let model
+    if (configured) {
+      const slash = configured.indexOf("/")
+      model = { providerID: configured.slice(0, slash), modelID: configured.slice(slash + 1) }
+      if (!provider(model.providerID)) return
+    } else {
+      model = conversation.recent.find(offered)
+    }
+    if (!model) {
+      // OpenCode offers a few models of its own to anybody. Without a sign-in it
+      // would take one of them, though nobody has chosen that.
+      const signed_in = providers.find(({ id, options }) => id !== "opencode" || options?.apiKey !== "public")
+      if (!signed_in) return
+      model = { providerID: signed_in.id, modelID: defaults[signed_in.id] }
+    }
+    const variant = conversation.variants[`${model.providerID}/${model.modelID}`]
+    return { model: { providerID: model.providerID, modelID: model.modelID },
+      ...(offered(model)?.variants?.[variant] ? { variant } : {}) }
+  }
+
   const rich = create_legacy_chat(client, {
+    ensure_conversation,
+    confined: Boolean(conversation),
     sessions: () => [...sessions.keys()], selected: () => selected,
     context: (id) => sessions.get(id)?.incomplete ? undefined : sessions.get(id)?.context,
     generation: (id) => sessions.get(id)?.generation,

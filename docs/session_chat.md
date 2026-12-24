@@ -32,6 +32,54 @@ unavailable. Host-selected input files are read once with an aggregate 8 MiB bou
 and sent as native data URIs. A remote native server cannot reinterpret a host
 selection as a different file on its own machine.
 
+`session-chat-note@1` lets a host send a note for the model with a message. The
+original server plugin sends it as a `synthetic` text part, which OpenCode
+gives to the model and shows nobody; the chat leaves out every synthetic text,
+OpenCode's own accounts of attached files among them. The prompt of the current
+TUI client is a single text, which has no place for a note, so there a message
+with one is rejected as a whole.
+
+A program confined with `tool-confinement@1` has a configuration of its own and
+private directories. It uses the person's sign-ins, and of the person's global
+configuration only `provider`, `model`, `small_model`, `enabled_providers`,
+`disabled_providers`, and the model and variant of the default agent. Project
+configurations and the variables that change OpenCode's configuration have no
+part in it.
+
+The private data directory holds the conversations and the logs, and a hard
+link to the person's `auth.json`. OpenCode writes a renewed sign-in into this
+file, so the person's other sessions have it as well. This needs both
+directories on one volume. Without that, and with a sign-in of the type
+`wellknown`, which brings a configuration of its server, the launch gives
+`tool_confinement_unavailable`. A key in a variable is found when the
+configuration names the variable, or OpenCode's model list names it for a
+provider that the person has configured or used.
+
+The model is the one that OpenCode's terminal would take: that of the default
+agent, else the configured one, else the first available of those used last,
+which OpenCode keeps in `model.json` in its state directory, with the variant
+that is stored there. The model list is the one of the person's own OpenCode,
+and a confined program does not renew it. OpenCode has a few models of its maker
+that need no sign-in. One that the person has configured or used is taken, but
+when nothing is set up the chat gives `sign_in_required` instead of taking one.
+
+OpenCode 2 keeps the sign-ins and the conversations in one database, so
+`tool-confinement@1` refuses it for now.
+
+Nobody can sign in to a confined program. When the error of an answer says that
+the provider did not take the sign-in, the chat accepts no more input and gives
+`sign_in_required`. That is a missing key, the status 401, a renewal that was
+refused, or Google's reason `API_KEY_INVALID`. A 403 is not taken for it,
+because providers answer the same to a message that they object to.
+
+Any other error of an answer ends a confined turn with a record of the program
+as `tool-confinement@1` describes it, and the chat accepts further input. The
+text is the provider's sentence from the body of its answer, else OpenCode's
+sentence, else the name of the error. A message without an answer, for example
+for a model that OpenCode does not know, gets the error that OpenCode reports
+for the session. OpenCode's own repeated attempts end with such an error or
+with an answer, and are not shown.
+
 Accepted input means native admission was acknowledged. It does not mean the
 model finished. A post-dispatch lost or malformed receipt is uncertain and cannot
 trigger automatic replay. Native results survive a later view close or resource

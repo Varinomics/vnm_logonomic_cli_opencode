@@ -962,9 +962,11 @@ int main(int argc, char** argv)
         environment.set("PATH", addon::Json_value(path_string(directory) + ";" + powershell_directory));
         return environment;
     };
+    bool is_too_old = false;
     check(!opencode::verified_launch(shell_launcher, shell_argv, npm_installation("shim", "1.18.10"),
-            path_string(root), false, context),
+            path_string(root), false, context, std::chrono::steady_clock::now(), false, &is_too_old),
         "the version evidence is what the PowerShell launch runs");
+    check(is_too_old, "an OpenCode without the native contract is told apart from a program that is not known");
     // What PowerShell runs can change without changing anything the package
     // can identify; here the shim keeps its size and time.
     const auto cached_environment = npm_installation("cached", "1.18.25");

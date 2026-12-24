@@ -161,6 +161,8 @@ int main()
         {"launch-preparation", 3}, {"managed-assets", 1}, {"structured-session", 3},
         {addon::k_authoring_session_capability_id, addon::k_authoring_session_version},
         {addon::k_interactive_initial_prompt_capability_id, addon::k_interactive_initial_prompt_version},
+        {addon::k_tool_confinement_capability_id, addon::k_tool_confinement_version},
+        {addon::k_session_chat_note_capability_id, addon::k_session_chat_note_version},
         {"delegated-session", 3}, {"lifecycle-events", 2}, {"helper-ingress", 2},
         {addon::k_delegated_model_selection_capability_id, addon::k_delegated_model_selection_version},
         {addon::k_attention_kind_capability_id, addon::k_attention_kind_version},

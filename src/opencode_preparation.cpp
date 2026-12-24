@@ -1,5 +1,6 @@
 #include "opencode_preparation.h"
 #include "opencode_acp.h"
+#include "opencode_confinement.h"
 #include "opencode_conversation.h"
 #include "opencode_launcher.h"
 
@@ -210,6 +211,11 @@ std::string read_instruction(const fs::path& path, std::size_t expected_size)
 
 } // namespace
 
+std::optional<addon::Json_value> parse_jsonc(std::string_view text)
+{
+    return addon::parse_json(uncomment_jsonc(text), {}, nullptr);
+}
+
 Inline_config inline_config(const addon::Json_value& environment, std::string_view environment_name)
 {
     Inline_config config;
@@ -227,7 +233,7 @@ Inline_config inline_config(const addon::Json_value& environment, std::string_vi
     if (!selected || blank(selected->as_string())) {
         return config;
     }
-    const auto parsed = addon::parse_json(uncomment_jsonc(selected->as_string()), {}, nullptr);
+    const auto parsed = parse_jsonc(selected->as_string());
     if (!parsed || !parsed->is_object()) {
         throw std::runtime_error("OpenCode configuration must be a JSON object.");
     }
@@ -356,13 +362,23 @@ std::string literal_config_json(const addon::Json_value& value)
     return result;
 }
 
-std::string interactive_config(addon::Json_value config, const std::string& instruction,
-    const std::optional<addon::Session_wake_preparation>& wake = std::nullopt,
-    const std::optional<addon::Session_chat_preparation>& chat = std::nullopt)
+addon::Json_value managed_plugin_options(
+    const std::optional<addon::Session_wake_preparation>& wake,
+    const std::optional<addon::Session_chat_preparation>& chat)
 {
-    auto instructions = config.find("instructions") ? *config.find("instructions") : addon::Json_value::array();
-    instructions.push_back(addon::Json_value(instruction));
-    config.set("instructions", std::move(instructions));
+    auto options = addon::Json_value::object();
+    if (wake && wake->available) {
+        options.set("session_wake", wake->binding);
+    }
+    else
+    if (chat && chat->available) {
+        options.set("session_chat", chat->binding);
+    }
+    return options;
+}
+
+std::string with_managed_plugin(addon::Json_value config, const addon::Json_value& options)
+{
     const auto plugins = config.find("plugin") ? *config.find("plugin") : addon::Json_value::array();
     config.erase("plugin");
     std::string result = literal_config_json(config);
@@ -372,16 +388,23 @@ std::string interactive_config(addon::Json_value config, const std::string& inst
         result += literal_config_json(plugin) + ",";
     }
     // The host substitutes a complete JSON string, including Windows escaping.
-    const auto* binding = wake && wake->available ? &wake->binding : chat && chat->available ? &chat->binding : nullptr;
-    if (binding) {
-        auto options = addon::Json_value::object();
-        options.set(wake && wake->available ? "session_wake" : "session_chat", *binding);
+    if (!options.as_object().empty()) {
         result += "[{{asset_json:assets/logonomic_opencode_plugin.mjs}}," + literal_config_json(options) + "]]}";
     }
     else {
         result += "{{asset_json:assets/logonomic_opencode_plugin.mjs}}]}";
     }
     return result;
+}
+
+std::string interactive_config(addon::Json_value config, const std::string& instruction,
+    const std::optional<addon::Session_wake_preparation>& wake = std::nullopt,
+    const std::optional<addon::Session_chat_preparation>& chat = std::nullopt)
+{
+    auto instructions = config.find("instructions") ? *config.find("instructions") : addon::Json_value::array();
+    instructions.push_back(addon::Json_value(instruction));
+    config.set("instructions", std::move(instructions));
+    return with_managed_plugin(std::move(config), managed_plugin_options(wake, chat));
 }
 
 addon::Session_wake_preparation prepare_wake(bool verified)
@@ -412,14 +435,15 @@ void prepare_native_input(addon::Launch_patch& patch, bool verified, bool wake, 
     if (chat) patch.session_chat = addon::Session_chat_preparation{native.available, native.binding, native.reason};
 }
 
-bool configure_tui(
-    addon::Launch_patch& patch,
-    const addon::Json_value& environment,
+// Adds the package's TUI plugin to the configuration of the server and binds it
+// to this launch.
+bool add_tui_plugin(
+    addon::Launch_patch&            patch,
+    Inline_config                   server,
     const std::vector<std::string>& declared_assets,
-    std::string_view title_instruction,
-    bool session_wake,
-    bool session_chat,
-    addon::Invocation_context& context)
+    bool                            session_wake,
+    bool                            session_chat,
+    addon::Invocation_context&      context)
 {
     if (std::find(declared_assets.begin(), declared_assets.end(), k_tui_plugin_asset) == declared_assets.end()) {
         context.fail(addon::Result_status::FAILED, "asset_undeclared");
@@ -432,11 +456,6 @@ bool configure_tui(
         context.fail(addon::Result_status::UNAVAILABLE, "package_root_unavailable");
         return false;
     }
-    const auto instruction = materialize_instruction(patch.profile_storage->root, title_instruction, false);
-    auto server = inline_config(environment);
-    auto instructions = server.value.find("instructions") ? *server.value.find("instructions") : addon::Json_value::array();
-    instructions.push_back(addon::Json_value(instruction));
-    server.value.set("instructions", std::move(instructions));
     auto plugins = server.value.find("plugins") ? *server.value.find("plugins") : addon::Json_value::array();
     plugins.push_back(addon::Json_value(path_text(package_root / "assets" / "opencode_tui")));
     server.value.set("plugins", std::move(plugins));
@@ -454,6 +473,23 @@ bool configure_tui(
     patch.set.emplace_back("OPENCODE_LOGONOMIC_EVENT_RELAY_ENABLED", "1");
     patch.disposition = addon::Launch_disposition{true, true, false};
     return true;
+}
+
+bool configure_tui(
+    addon::Launch_patch& patch,
+    const addon::Json_value& environment,
+    const std::vector<std::string>& declared_assets,
+    std::string_view title_instruction,
+    bool session_wake,
+    bool session_chat,
+    addon::Invocation_context& context)
+{
+    const auto instruction = materialize_instruction(patch.profile_storage->root, title_instruction, false);
+    auto server = inline_config(environment);
+    auto instructions = server.value.find("instructions") ? *server.value.find("instructions") : addon::Json_value::array();
+    instructions.push_back(addon::Json_value(instruction));
+    server.value.set("instructions", std::move(instructions));
+    return add_tui_plugin(patch, std::move(server), declared_assets, session_wake, session_chat, context);
 }
 
 // Refuses, on `context`, a launcher that an interactive launch or resume
@@ -557,6 +593,66 @@ void finish_interactive(
     context.succeed(addon::encode_launch_patch(patch, 3));
 }
 
+// The program a host confines to its own tools. Of the person's setup it gets
+// the sign-ins and the choice of the model, so its configuration starts empty.
+void prepare_confined(
+    const addon::Prepare_request&         request,
+    addon::Invocation_context&            context,
+    std::chrono::steady_clock::time_point started)
+{
+    addon::Launch_patch patch;
+    patch.profile_storage = request.profile_storage;
+    confine_environment(patch, request);
+    prepare_directories(request);
+    // Even the question for its version makes OpenCode create its folders.
+    auto environment = request.launch_environment->effective_environment;
+    for (const auto& [name, value] : patch.set) {
+        environment.set(name, addon::Json_value(value));
+    }
+    bool       is_too_old = false;
+    const auto launch     = verified_launch(request.launcher, request.launcher_argv, environment,
+        request.working_directory, false, context, started, false, &is_too_old);
+    if (context.cancel_requested()) {
+        context.fail(addon::Result_status::CANCELLED, "cancelled");
+        return;
+    }
+    const auto person  = persons_choice(request);
+    auto       refusal = confinement_refusal(request, launch, person);
+    if (is_too_old) {
+        refusal = addon::reason::k_tool_confinement_capability_missing;
+    }
+    else
+    if (!refusal && !take_over_sign_in(request, person)) {
+        refusal = addon::reason::k_tool_confinement_unavailable;
+    }
+    if (refusal) {
+        patch = {};
+        patch.profile_storage  = request.profile_storage;
+        patch.disposition      = addon::Launch_disposition{false, false, false};
+        patch.tool_confinement = addon::Tool_confinement_acknowledgment{false, *refusal, {}};
+        if (request.session_chat) {
+            patch.session_chat = addon::Session_chat_preparation{false, addon::Json_value::object(), *refusal};
+        }
+        context.succeed(addon::encode_launch_patch(patch, 3));
+        return;
+    }
+    forgo_plugin_package(request, launch->version);
+    patch.argv             = launch->argv;
+    patch.tool_confinement = addon::Tool_confinement_acknowledgment{true, {}, {}, person.environment_names};
+    const auto& server     = request.tool_confinement->server;
+    for (const auto& tool : server.tools) {
+        patch.tool_confinement->tool_names.push_back(confined_tool_name(server, tool));
+    }
+    prepare_native_input(patch, true, request.session_wake.has_value(), request.session_chat.has_value());
+    auto options = managed_plugin_options(patch.session_wake, patch.session_chat);
+    options.set("conversation", confined_conversation(person));
+    patch.set.emplace_back("OPENCODE_CONFIG_CONTENT", with_managed_plugin(confined_config(request, person), options));
+    patch.set.emplace_back("OPENCODE_LOGONOMIC_EVENT_RELAY_ENABLED", "1");
+    patch.disposition = addon::Launch_disposition{true, true, false};
+    bind_conversation_source(patch, std::nullopt);
+    context.succeed(addon::encode_launch_patch(patch, 3));
+}
+
 void prepare_interactive(addon::Invocation_context& context, std::chrono::steady_clock::time_point started)
 {
     addon::Contract_failure failure;
@@ -570,7 +666,10 @@ void prepare_interactive(addon::Invocation_context& context, std::chrono::steady
     {
         return;
     }
-    auto config = inline_config(request->launch_environment->effective_environment);
+    if (request->tool_confinement) {
+        prepare_confined(*request, context, started);
+        return;
+    }
     // The host's complete invocation, shell included, is what the verification
     // must match before the event relay may report this launch's lifecycle.
     const auto launch = verified_launch(request->launcher, request->launcher_argv,
@@ -579,6 +678,7 @@ void prepare_interactive(addon::Invocation_context& context, std::chrono::steady
         context.fail(addon::Result_status::CANCELLED, "cancelled");
         return;
     }
+    auto config = inline_config(request->launch_environment->effective_environment);
     const auto conversation_source = prepare_conversation_source(request->launcher, request->launcher_argv,
         request->launch_environment->effective_environment, request->working_directory, launch ? &*launch : nullptr);
     std::optional<std::vector<std::string>> initial_invocation;

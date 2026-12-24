@@ -2,8 +2,10 @@
 
 #include <logonomic_cli_addon/adapter_runtime.h>
 #include <logonomic_cli_addon/launcher_discovery.h>
+#include <logonomic_cli_addon/launcher_utilities.h>
 
 #include <chrono>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -66,6 +68,16 @@ std::optional<std::vector<std::string>> tui_invocation(
 
 bool uses_tui_plugin(std::string_view version);
 
+// The directory that OpenCode takes for the person's home. Can be empty.
+std::filesystem::path home_directory(const addon::Environment& environment);
+
+// OpenCode's own folder in the one that `variable` names, or in `fallback` in
+// the home directory. Empty when the environment does not say where it is.
+std::filesystem::path opencode_directory(
+    const addon::Environment&    environment,
+    std::string_view             variable,
+    const std::filesystem::path& fallback);
+
 bool local_interactive_launcher(const addon::Launcher_request& launcher,
     const std::vector<std::string>& launcher_argv, const addon::Json_value& effective_environment,
     std::string_view working_directory);
@@ -84,6 +96,8 @@ int remaining_probe_ms(const addon::Invocation_context& context, std::chrono::st
 
 // Probes only a native image or a verified stock npm installation. Delegated
 // probes execute the selected shim, preserving its behavior and version evidence.
+// `is_too_old` tells an OpenCode without the native contract that a launch needs
+// from every other program that is not verified.
 std::optional<Verified_launch> verified_launch(
     const addon::Launcher_request&  launcher,
     const std::vector<std::string>& launcher_argv,
@@ -92,6 +106,7 @@ std::optional<Verified_launch> verified_launch(
     bool                            delegated,
     addon::Invocation_context&     context,
     std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now(),
-    bool                            probe_native_image = false);
+    bool                            probe_native_image = false,
+    bool*                           is_too_old = nullptr);
 
 } // namespace opencode
