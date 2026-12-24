@@ -294,6 +294,13 @@ export function create_legacy_chat(client, native) {
   const observed = new Map()
   const pending = new Map()
   const reverts = new Map()
+  // By session: OpenCode takes no message during a turn. "asked" stands from a
+  // message of this chat until OpenCode reports the turn that it begins, or the
+  // error that kept it from beginning one.
+  const busy = new Map()
+  // The answers that failed, by session. OpenCode is idle before it has written
+  // down how such an answer ended.
+  const failing = new Map()
   let retained_bytes = 0
   let lost = false
 
@@ -399,6 +406,7 @@ export function create_legacy_chat(client, native) {
       view.publish(native_records(view), native_requests(view), {
         history_complete: true, history_coverage: view.history_coverage, features,
         ...(needs_sign_in(view) ? { input_available: false, input_reason: "sign_in_required" }
+          : busy.get(view.session_id) || failing.has(view.session_id) ? { input_available: false, input_reason: "native_turn_busy" }
           : native.context(view.session_id) ? { input_available: true }
           : { input_available: false, input_reason: "native_turn_context_unavailable" }),
       }, reset)
@@ -406,6 +414,10 @@ export function create_legacy_chat(client, native) {
       if (!reset && error?.message === "native_chat_resource_capacity") { capture(view, true); return }
       view.fail(error?.message === "native_chat_resource_capacity" ? error.message : "native_chat_projection_unavailable")
     }
+  }
+  function set_busy(id, value) {
+    busy.set(id, value)
+    for (const view of [...owner.views.values()]) if (view.session_id === id) capture(view)
   }
   function update(event) {
     const value = event?.properties
@@ -415,10 +427,13 @@ export function create_legacy_chat(client, native) {
       for (const row of observed.get(id)?.values() ?? []) retained_bytes -= bytes({ info: row.info, parts: [...row.parts] })
       observed.delete(id)
       reverts.delete(id)
+      busy.delete(id)
+      failing.delete(id)
       for (const [key, request] of pending) if (request.sessionID === id) pending.delete(key)
       for (const view of owner.views.values()) if (view.session_id === id) view.fail("native_session_deleted")
       return
     }
+    if (event.type === "session.status") busy.set(id, value.status?.type !== "idle")
     let reset = false
     if (["session.created", "session.updated"].includes(event.type) && value.info?.id === id && !value.info.parentID) {
       if (!observed_session(id)) { for (const view of [...owner.views.values()]) view.fail("native_chat_retained_capacity"); return }
@@ -426,12 +441,14 @@ export function create_legacy_chat(client, native) {
       reset = JSON.stringify(reverts.get(id) ?? null) !== JSON.stringify(revert)
       reverts.set(id, revert)
     }
-    if (event.type === "session.error" && reported(value.error)) {
+    if (event.type === "session.error") {
       // An answer carries its own error. A message that never gets one, for
       // example because OpenCode does not know the model, has only this event,
       // and a stack trace in a second one.
       const last = [...observed.get(id)?.values() ?? []].findLast((row) => row.info && !row.removed)
-      if (last?.info.role === "user") last.failure ??= copy(value.error)
+      if (last?.info.role === "user" && reported(value.error)) last.failure ??= copy(value.error)
+      if (last?.info.role === "assistant" && !last.info.time?.completed) failing.set(id, last.info.id)
+      if (busy.get(id) === "asked") busy.set(id, false)
     }
     const message_id = value.info?.role ? value.info.id : value.part?.messageID ?? value.messageID
     if (identity(message_id) && event.type.startsWith("message.")) {
@@ -451,6 +468,7 @@ export function create_legacy_chat(client, native) {
         if (!part || typeof part[value.field] !== "string" || typeof value.delta !== "string") lost = true
         else part[value.field] += value.delta
       }
+      if (failing.get(id) === message_id && (row.removed || row.info?.time?.completed)) failing.delete(id)
       retained_bytes += bytes({ info: row.info, parts: [...row.parts] }) - before
       rows.set(message_id, row)
       if (retained_bytes > max_state_bytes || rows.size > 16384) lost = true
@@ -484,13 +502,15 @@ export function create_legacy_chat(client, native) {
       view.loading = true
       owner.views.set(view.id, view)
       try {
-        const [response, selected] = await Promise.all([
+        const [response, selected, status] = await Promise.all([
           client.session.messages({ path: { id: view.session_id }, query: { limit: history_window }, throwOnError: true }),
           client.session.get({ path: { id: view.session_id }, throwOnError: true }),
+          client.session.status({ throwOnError: true }),
         ])
         if (view.closed || lost || response.error || !Array.isArray(response.data) || bytes(response.data) > max_state_bytes ||
-            selected.error || selected.data?.id !== view.session_id || selected.data.parentID) { view.close(); return }
+            selected.error || selected.data?.id !== view.session_id || selected.data.parentID || status.error) { view.close(); return }
         if (!reverts.has(view.session_id)) reverts.set(view.session_id, copy(selected.data.revert ?? null))
+        if (!busy.has(view.session_id)) busy.set(view.session_id, (status.data?.[view.session_id]?.type ?? "idle") !== "idle")
         view.rows = merge_live(response.data, view.session_id)
         view.history_coverage = response.data.length < history_window ? "complete" : "retained_window"
         view.loading = false
@@ -507,7 +527,8 @@ export function create_legacy_chat(client, native) {
         if (view.closed || native.generation(view.session_id) !== generation || session.error || session.data?.id !== view.session_id || session.data.parentID || status.error ||
             [...pending.values()].some((item) => item.sessionID === view.session_id)) return view.response(rejected("native_state_changed"))
         // OpenCode ends a turn shortly after its last answer is complete.
-        if ((status.data?.[view.session_id]?.type ?? "idle") !== "idle") return view.response(rejected("native_turn_busy"))
+        if ((status.data?.[view.session_id]?.type ?? "idle") !== "idle" || busy.get(view.session_id) === "asked")
+          return view.response(rejected("native_turn_busy"))
         let parts
         try { parts = await native_inputs(request.inputs, signal) }
         catch (error) { return view.response(rejected(error?.message?.startsWith("native_input_") ? error.message : "native_input_unavailable")) }
@@ -515,8 +536,16 @@ export function create_legacy_chat(client, native) {
           return view.response(unavailable("native_state_changed"))
         if (request.note) parts.unshift({ type: "text", text: request.note, synthetic: true })
         mark()
-        const result = await client.session.promptAsync({ path: { id: view.session_id }, body: { ...context, parts }, signal, throwOnError: true })
-        return view.response(result.error ? { disposition: "uncertain", reason: "native_prompt_receipt_invalid" } : accepted(request.operation_id))
+        // OpenCode confirms a message before it reports the turn.
+        set_busy(view.session_id, "asked")
+        let taken = false
+        try {
+          const result = await client.session.promptAsync({ path: { id: view.session_id }, body: { ...context, parts }, signal, throwOnError: true })
+          taken = !result.error
+        } finally {
+          if (!taken && busy.get(view.session_id) === "asked") set_busy(view.session_id, false)
+        }
+        return view.response(taken ? accepted(request.operation_id) : { disposition: "uncertain", reason: "native_prompt_receipt_invalid" })
       }
       view.respond = async (request, signal, mark) => {
         const held = view.requests.get(request.request_id)

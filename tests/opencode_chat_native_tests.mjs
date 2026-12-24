@@ -118,12 +118,23 @@ async function legacy_contract() {
     const input = { stream_id: id(1), operation_id: id(4), inputs: [{ kind: "text", text: "Keep **typed** input" }] }
     assert.equal((await send(binding, "chat-submit", input)).result.disposition, "accepted")
     assert.deepEqual(prompts[0].body, { agent: "plan", model: { providerID: "source", modelID: "native" }, variant: "careful", parts: [{ type: "text", text: input.inputs[0].text }] })
+    // OpenCode confirms a message before it reports the turn.
+    const works = ({ state }) => !state.input_available && state.input_reason === "native_turn_busy"
+    const waits = ({ state }) => state.input_available && !state.input_reason
+    await view.until(works)
+    const between = (await send(binding, "chat-submit", { ...input, operation_id: id(8) })).result
+    assert.equal(between.disposition, "rejected")
+    assert.equal(between.reason, "native_turn_busy")
+    event("session.status", { sessionID: "ses_primary", status: { type: "busy" } })
+    event("session.status", { sessionID: "ses_primary", status: { type: "idle" } })
+    await view.until(waits)
     event("message.updated", { info: { ...native_rows[0].info, error: { name: "APIError", data: { statusCode: 401 } } } })
     const noted = { ...input, operation_id: id(7), note: "Order 3 was confirmed." }
     assert.equal((await send(binding, "chat-submit", noted)).result.disposition, "accepted",
       "a person can sign in again in the terminal after a refused key")
     assert.deepEqual(prompts.pop().body.parts, [{ type: "text", text: noted.note, synthetic: true },
       { type: "text", text: input.inputs[0].text }], "the model can tell the host's note from the person's text")
+    await view.until(works)
     event("message.updated", { info: { id: "msg_11", role: "user", sessionID: "ses_primary", time: { created: 2 } } })
     event("message.part.updated", { part: { id: "part_4", type: "text", text: noted.note, synthetic: true,
       sessionID: "ses_primary", messageID: "msg_11" } })
@@ -131,18 +142,26 @@ async function legacy_contract() {
       sessionID: "ses_primary", messageID: "msg_11" } })
     await view.until(({ records }) => records.size === 3)
     assert(![...view.records.values()].some(item => item.text === noted.note), "a note is no message of the person")
+    event("session.error", { sessionID: "ses_primary", error: { name: "UnknownError", data: { message: "Model not found" } } })
+    await view.until(waits)
     event("message.removed", { sessionID: "ses_primary", messageID: "msg_11" })
     await view.until(({ records }) => records.size === 2)
     busy = true
     const early = (await send(binding, "chat-submit", { ...input, operation_id: id(6) })).result
     assert.equal(early.disposition, "rejected")
     assert.equal(early.reason, "native_turn_busy")
+    event("session.status", { sessionID: "ses_primary", status: { type: "busy" } })
+    await view.until(works)
     busy = false
+    event("session.status", { sessionID: "ses_primary", status: { type: "idle" } })
+    await view.until(waits)
     fail_prompt = true
     const lost = { ...input, operation_id: id(5) }
     assert.equal((await send(binding, "chat-submit", lost)).result.disposition, "uncertain")
     assert.equal((await send(binding, "chat-submit", lost)).result.disposition, "uncertain")
     assert.equal(prompts.length, 2, "ACK loss cannot replay native input")
+    await view.until(works)
+    await view.until(waits)
     current_revert = { messageID: "msg_10", partID: "part_2" }
     event("session.updated", { info: { id: "ses_primary", revert: current_revert } })
     await view.until(({ records, event }) => event.reset && records.size === 1)
@@ -223,12 +242,15 @@ async function confined_contract() {
     native.event({ type: "session.created", properties: { info: { id: "ses_confined" } } })
     watch = await open(binding, "chat-open", { stream_id: id(1), conversation_id: "ses_confined" })
     assert.equal((await watch.next()).result.conversation_id, "ses_confined")
+    const status = type => native.event({ type: "session.status", properties: { sessionID: "ses_confined", status: { type } } })
     const input = { stream_id: id(1), operation_id: id(2), inputs: [{ kind: "text", text: "First" }] }
     assert.equal((await send(binding, "chat-submit", input)).result.disposition, "accepted")
+    status("busy")
+    status("idle")
 
     const view = projection(watch)
     const answer = error => native.event({ type: "message.updated", properties: { info: {
-      id: "msg_1", role: "assistant", sessionID: "ses_confined", time: { created: 1 }, error } } })
+      id: "msg_1", role: "assistant", sessionID: "ses_confined", time: { created: 1, completed: 1 }, error } } })
     const api_key_invalid = JSON.stringify({ error: { status: "INVALID_ARGUMENT", details: [{ reason: "API_KEY_INVALID" }] } })
     const refusals = [{ name: "APIError", data: { statusCode: 401 } }, { name: "ProviderAuthError", data: { providerID: "local" } },
       { name: "APIError", data: { statusCode: 400, responseBody: api_key_invalid } },
@@ -244,6 +266,8 @@ async function confined_contract() {
     answer({ name: "APIError", data: { statusCode: 403, responseBody: "The message was flagged." } })
     assert.equal((await send(binding, "chat-submit", { ...input, operation_id: id(3) })).result.disposition, "accepted",
       "an objection to one message is no refused key")
+    status("busy")
+    status("idle")
     assert.equal(prompts.length, 2)
 
     const last = () => [...view.records.values()].at(-1)
@@ -273,6 +297,19 @@ async function confined_contract() {
     session_error("Error: Model not found\n    at prompt.ts:1")
     await notice("Model not found: local/small.")
     assert.equal(view.records.size, 1)
+
+    // OpenCode says that it is idle before it says how the answer failed.
+    const failure = { name: "APIError", data: { statusCode: 404, message: "No such model." } }
+    const failed = rest => native.event({ type: "message.updated", properties: { info: {
+      id: "msg_3", role: "assistant", sessionID: "ses_confined", time: { created: 3 }, ...rest } } })
+    status("busy")
+    failed({})
+    await view.until(({ state }) => !state.input_available && state.input_reason === "native_turn_busy")
+    native.event({ type: "session.error", properties: { sessionID: "ses_confined", error: failure } })
+    status("idle")
+    setTimeout(() => failed({ time: { created: 3, completed: 4 }, error: failure }), 100)
+    await view.until(({ state }) => state.input_available)
+    assert.equal(last().text, "No such model.", "a message that waits for the end of an answer learns first that it has failed")
   } finally { watch?.socket.destroy(); await native.dispose() }
 }
 
