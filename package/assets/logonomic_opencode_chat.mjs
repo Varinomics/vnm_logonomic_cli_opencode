@@ -442,12 +442,15 @@ export function create_legacy_chat(client, native) {
       reverts.set(id, revert)
     }
     if (event.type === "session.error") {
-      // An answer carries its own error. A message that never gets one, for
-      // example because OpenCode does not know the model, has only this event,
-      // and a stack trace in a second one.
+      // An answer that fails gets its own error and its end after this event.
+      // A message without an answer, for example because OpenCode does not know
+      // the model, has only this event, and a stack trace in a second one. So
+      // has an answer that failed before the model was asked for it: OpenCode is
+      // idle then and leaves it as it is.
       const last = [...observed.get(id)?.values() ?? []].findLast((row) => row.info && !row.removed)
-      if (last?.info.role === "user" && reported(value.error)) last.failure ??= copy(value.error)
-      if (last?.info.role === "assistant" && !last.info.time?.completed) failing.set(id, last.info.id)
+      const unfinished = last?.info.role === "assistant" && !last.info.time?.completed
+      if (unfinished && busy.get(id)) failing.set(id, last.info.id)
+      else if ((unfinished || last?.info.role === "user") && reported(value.error)) last.failure ??= copy(value.error)
       if (busy.get(id) === "asked") busy.set(id, false)
     }
     const message_id = value.info?.role ? value.info.id : value.part?.messageID ?? value.messageID

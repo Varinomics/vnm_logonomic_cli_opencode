@@ -310,6 +310,15 @@ async function confined_contract() {
     setTimeout(() => failed({ time: { created: 3, completed: 4 }, error: failure }), 100)
     await view.until(({ state }) => state.input_available)
     assert.equal(last().text, "No such model.", "a message that waits for the end of an answer learns first that it has failed")
+
+    // OpenCode 1.18.33 leaves an answer as it is that failed before the model
+    // was asked for it, and reports the error when it is idle.
+    status("busy")
+    native.event({ type: "message.updated", properties: { info: {
+      id: "msg_4", role: "assistant", sessionID: "ses_confined", time: { created: 5 } } } })
+    status("idle")
+    session_error("Error: The instructions are missing.\n    at prompt.ts:1")
+    await notice("Error: The instructions are missing.")
   } finally { watch?.socket.destroy(); await native.dispose() }
 }
 
