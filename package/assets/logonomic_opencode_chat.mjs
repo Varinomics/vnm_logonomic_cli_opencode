@@ -446,10 +446,11 @@ export function create_legacy_chat(client, native) {
       // A message without an answer, for example because OpenCode does not know
       // the model, has only this event, and a stack trace in a second one. So
       // has an answer that failed before the model was asked for it: OpenCode is
-      // idle then and leaves it as it is.
+      // idle then and leaves it as it is. While it has only been asked, it has
+      // not begun another one.
       const last = [...observed.get(id)?.values() ?? []].findLast((row) => row.info && !row.removed)
       const unfinished = last?.info.role === "assistant" && !last.info.time?.completed
-      if (unfinished && busy.get(id)) failing.set(id, last.info.id)
+      if (unfinished && busy.get(id) === true) failing.set(id, last.info.id)
       else if ((unfinished || last?.info.role === "user") && reported(value.error)) last.failure ??= copy(value.error)
       if (busy.get(id) === "asked") busy.set(id, false)
     }

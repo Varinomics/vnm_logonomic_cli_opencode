@@ -319,6 +319,12 @@ async function confined_contract() {
     status("idle")
     session_error("Error: The instructions are missing.\n    at prompt.ts:1")
     await notice("Error: The instructions are missing.")
+
+    // An answer that was left like that does not hold up what comes after it.
+    assert.equal((await send(binding, "chat-submit", { ...input, operation_id: id(4) })).result.disposition, "accepted")
+    await view.until(({ state }) => !state.input_available && state.input_reason === "native_turn_busy")
+    session_error("Agent not found.")
+    await view.until(({ state }) => state.input_available)
   } finally { watch?.socket.destroy(); await native.dispose() }
 }
 
