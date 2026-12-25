@@ -181,12 +181,12 @@ const providers = [
 ]
 
 async function confined_program(config, { recent = [], variants = {}, offered = providers } = {}) {
-  const created = [], prompts = []
+  const created = [], prompts = [], answers = { status: undefined }
   const client = { session: {
     create: async ({ body }) => { created.push(body); return { data: { id: "ses_confined", title: body.title } } },
     messages: async () => ({ data: [] }),
     get: async ({ path }) => ({ data: { id: path.id } }),
-    status: async () => ({ data: {} }),
+    status: async () => { await answers.status; return { data: {} } },
     promptAsync: async request => { prompts.push(request); return {} },
   }, config: {
     get: async () => ({ data: { agent: { assistant: {} }, ...config } }),
@@ -194,7 +194,7 @@ async function confined_program(config, { recent = [], variants = {}, offered = 
   } }
   const registration = join(root, "confined.json")
   const native = await create_session_wake(client, registration, { agent: "assistant", recent, variants })
-  return { native, created, prompts, binding: JSON.parse(await readFile(registration, "utf8")) }
+  return { native, created, prompts, answers, binding: JSON.parse(await readFile(registration, "utf8")) }
 }
 
 // The oracle is what OpenCode 1.18.33 takes in its terminal, in
@@ -232,7 +232,7 @@ async function confined_model() {
 
 // A program that nobody types into has its conversation before the first message.
 async function confined_contract() {
-  const { native, created, prompts, binding } = await confined_program({ model: "local/scripted" })
+  const { native, created, prompts, answers, binding } = await confined_program({ model: "local/scripted" })
   let watch
   try {
     const list = () => send(binding, "chat-list", { limit: 32, cursor: "" })
@@ -312,19 +312,31 @@ async function confined_contract() {
     assert.equal(last().text, "No such model.", "a message that waits for the end of an answer learns first that it has failed")
 
     // OpenCode 1.18.33 leaves an answer as it is that failed before the model
-    // was asked for it, and reports the error when it is idle.
-    status("busy")
-    native.event({ type: "message.updated", properties: { info: {
-      id: "msg_4", role: "assistant", sessionID: "ses_confined", time: { created: 5 } } } })
-    status("idle")
-    session_error("Error: The instructions are missing.\n    at prompt.ts:1")
-    await notice("Error: The instructions are missing.")
+    // was asked for it, and reports the error right after it is idle.
+    const unfinished = async (message, created) => {
+      status("busy")
+      native.event({ type: "message.updated", properties: { info: {
+        id: message, role: "assistant", sessionID: "ses_confined", time: { created } } } })
+      await view.until(({ state }) => !state.input_available && state.input_reason === "native_turn_busy")
+      status("idle")
+    }
+    let answer_status
+    answers.status = new Promise(resolve => { answer_status = resolve })
+    await unfinished("msg_4", 5)
+    setTimeout(() => session_error("Error: The instructions are missing.\n    at prompt.ts:1"), 100)
+    await view.until(({ state }) => state.input_available)
+    assert.equal(last().text, "Error: The instructions are missing.", "a message that waits learns first that the answer has failed")
+    answer_status()
+
+    // Without a report the next message can go.
+    await unfinished("msg_5", 6)
+    await view.until(({ state }) => state.input_available)
 
     // An answer that was left like that does not hold up what comes after it.
     assert.equal((await send(binding, "chat-submit", { ...input, operation_id: id(4) })).result.disposition, "accepted")
     await view.until(({ state }) => !state.input_available && state.input_reason === "native_turn_busy")
     session_error("Agent not found.")
-    await view.until(({ state }) => state.input_available)
+    await notice("Agent not found.")
   } finally { watch?.socket.destroy(); await native.dispose() }
 }
 

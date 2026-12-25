@@ -298,9 +298,9 @@ export function create_legacy_chat(client, native) {
   // message of this chat until OpenCode reports the turn that it begins, or the
   // error that kept it from beginning one.
   const busy = new Map()
-  // The answers that failed, by session. OpenCode is idle before it has written
-  // down how such an answer ended.
-  const failing = new Map()
+  // The answers that have ended without saying how, by session. OpenCode is idle
+  // before it has written down or reported why one failed.
+  const ending = new Map()
   let retained_bytes = 0
   let lost = false
 
@@ -406,7 +406,7 @@ export function create_legacy_chat(client, native) {
       view.publish(native_records(view), native_requests(view), {
         history_complete: true, history_coverage: view.history_coverage, features,
         ...(needs_sign_in(view) ? { input_available: false, input_reason: "sign_in_required" }
-          : busy.get(view.session_id) || failing.has(view.session_id) ? { input_available: false, input_reason: "native_turn_busy" }
+          : busy.get(view.session_id) || ending.has(view.session_id) ? { input_available: false, input_reason: "native_turn_busy" }
           : native.context(view.session_id) ? { input_available: true }
           : { input_available: false, input_reason: "native_turn_context_unavailable" }),
       }, reset)
@@ -419,6 +419,14 @@ export function create_legacy_chat(client, native) {
     busy.set(id, value)
     for (const view of [...owner.views.values()]) if (view.session_id === id) capture(view)
   }
+  // OpenCode reports a failure right after it is idle. One that it has not
+  // reported when it answers another request does not come.
+  async function await_report(id, message_id) {
+    try { await client.session.status({ throwOnError: true }) } catch { /* It has had the time all the same. */ }
+    if (ending.get(id) !== message_id) return
+    ending.delete(id)
+    for (const view of [...owner.views.values()]) if (view.session_id === id) capture(view)
+  }
   function update(event) {
     const value = event?.properties
     const id = value?.sessionID ?? value?.info?.sessionID ?? value?.part?.sessionID ?? value?.info?.id
@@ -428,12 +436,21 @@ export function create_legacy_chat(client, native) {
       observed.delete(id)
       reverts.delete(id)
       busy.delete(id)
-      failing.delete(id)
+      ending.delete(id)
       for (const [key, request] of pending) if (request.sessionID === id) pending.delete(key)
       for (const view of owner.views.values()) if (view.session_id === id) view.fail("native_session_deleted")
       return
     }
-    if (event.type === "session.status") busy.set(id, value.status?.type !== "idle")
+    const last = [...observed.get(id)?.values() ?? []].findLast((row) => row.info && !row.removed)
+    const unfinished = last?.info.role === "assistant" && !last.info.time?.completed
+    if (event.type === "session.status") {
+      const idle = value.status?.type === "idle"
+      if (idle && busy.get(id) && unfinished && !last.failure && !ending.has(id)) {
+        ending.set(id, last.info.id)
+        void await_report(id, last.info.id)
+      }
+      busy.set(id, !idle)
+    }
     let reset = false
     if (["session.created", "session.updated"].includes(event.type) && value.info?.id === id && !value.info.parentID) {
       if (!observed_session(id)) { for (const view of [...owner.views.values()]) view.fail("native_chat_retained_capacity"); return }
@@ -448,10 +465,11 @@ export function create_legacy_chat(client, native) {
       // has an answer that failed before the model was asked for it: OpenCode is
       // idle then and leaves it as it is. While it has only been asked, it has
       // not begun another one.
-      const last = [...observed.get(id)?.values() ?? []].findLast((row) => row.info && !row.removed)
-      const unfinished = last?.info.role === "assistant" && !last.info.time?.completed
-      if (unfinished && busy.get(id) === true) failing.set(id, last.info.id)
-      else if ((unfinished || last?.info.role === "user") && reported(value.error)) last.failure ??= copy(value.error)
+      if (unfinished && busy.get(id) === true) ending.set(id, last.info.id)
+      else {
+        if ((unfinished || last?.info.role === "user") && reported(value.error)) last.failure ??= copy(value.error)
+        ending.delete(id)
+      }
       if (busy.get(id) === "asked") busy.set(id, false)
     }
     const message_id = value.info?.role ? value.info.id : value.part?.messageID ?? value.messageID
@@ -472,7 +490,7 @@ export function create_legacy_chat(client, native) {
         if (!part || typeof part[value.field] !== "string" || typeof value.delta !== "string") lost = true
         else part[value.field] += value.delta
       }
-      if (failing.get(id) === message_id && (row.removed || row.info?.time?.completed)) failing.delete(id)
+      if (ending.get(id) === message_id && (row.removed || row.info?.time?.completed)) ending.delete(id)
       retained_bytes += bytes({ info: row.info, parts: [...row.parts] }) - before
       rows.set(message_id, row)
       if (retained_bytes > max_state_bytes || rows.size > 16384) lost = true
