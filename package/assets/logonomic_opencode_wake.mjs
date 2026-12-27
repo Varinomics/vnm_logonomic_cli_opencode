@@ -1,10 +1,13 @@
+import { readFile, writeFile } from "node:fs/promises"
+import { resolve } from "node:path"
+
 import { create_wake_bridge, wake_identity as identity, wake_unavailable as unavailable } from "./logonomic_opencode_bridge.mjs"
 
 import { create_legacy_chat } from "./logonomic_opencode_chat.mjs"
 
 const max_sessions = 128
 
-export async function create_session_wake(client, registration_file, conversation) {
+export async function create_session_wake(client, registration_file, conversation, directory) {
   if (!registration_file || typeof client?.session?.promptAsync !== "function" ||
       typeof client?.session?.status !== "function" || typeof client?.session?.get !== "function") return
   const sessions = new Map()
@@ -66,15 +69,39 @@ export async function create_session_wake(client, registration_file, conversatio
   }
 
   // A confined program is not typed into, and OpenCode creates a session only
-  // with a message. Its conversation is therefore created when it is asked for.
-  // The title is given because OpenCode would ask the model for one.
+  // with a message. Its conversation is therefore created when it is asked for,
+  // unless the host goes on with an earlier one.
   let creation
+  let last_earlier_message = ""
   async function create_conversation() {
     const choice = await chosen_model()
     if (!choice) return "sign_in_required"
+    const id = await (conversation.continues ? earlier_session() : new_session())
+    if (!id) return "conversation_unavailable"
+    admit_root(id)
+    sessions.get(id).context = { agent: conversation.agent, ...choice }
+  }
+  // The title is given because OpenCode would ask the model for one.
+  async function new_session() {
     const { data } = await client.session.create({ body: { title: conversation.agent }, throwOnError: true })
-    admit_root(data.id)
-    sessions.get(data.id).context = { agent: conversation.agent, ...choice }
+    await writeFile(conversation.file, data.id)
+    return data.id
+  }
+  async function earlier_session() {
+    try {
+      const id = await readFile(conversation.file, "utf8")
+      // OpenCode answers in the directory of the session. When the host has moved the conversation, that one is
+      // gone, and there would never be an answer. The client of a plug-in has no method for this route.
+      await client._client.post({ url: "/experimental/control-plane/move-session",
+        headers: { "Content-Type": "application/json" }, body: { sessionID: id, destination: { directory } } })
+      const { data: session } = await client.session.get({ path: { id }, throwOnError: true })
+      if (resolve(session.directory) !== resolve(directory)) return
+      const { data } = await client.session.messages({ path: { id }, query: { limit: 1 }, throwOnError: true })
+      last_earlier_message = data.at(-1)?.info.id ?? ""
+      return id
+    } catch (error) {
+      if (error?.code !== "ENOENT" && error?.name !== "NotFoundError") throw error
+    }
   }
   // Returns why there is none.
   async function ensure_conversation() {
@@ -113,7 +140,7 @@ export async function create_session_wake(client, registration_file, conversatio
 
   const rich = create_legacy_chat(client, {
     ensure_conversation,
-    confined: Boolean(conversation),
+    confined: Boolean(conversation), last_earlier_message: () => last_earlier_message,
     sessions: () => [...sessions.keys()], selected: () => selected,
     context: (id) => sessions.get(id)?.incomplete ? undefined : sessions.get(id)?.context,
     generation: (id) => sessions.get(id)?.generation,
@@ -185,6 +212,8 @@ export async function create_session_wake(client, registration_file, conversatio
       record.turn_id = message.id
       rich?.context_changed(input.sessionID)
     },
+    before_model(input) { rich?.before_model(input.sessionID, input.agent) },
+    before_tool(input) { rich?.before_tool(input.sessionID, input.callID) },
     event(event) {
       const properties = event?.properties
       const session_id = properties?.sessionID ?? properties?.info?.sessionID ?? properties?.part?.sessionID ?? properties?.info?.id

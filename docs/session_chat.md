@@ -18,7 +18,7 @@ removed. Finite export still uses its separate SQLite/native-history contract.
 
 | Runtime integration | Source and history coverage | Human input |
 | --- | --- | --- |
-| Original `opencode-ai` server plugin | Its actually injected original SDK supplies one bounded `session.messages(limit: 200)` snapshot. Full native message/part events then update by native IDs; an unknown delta prefix explicitly invalidates the source. Complete native SessionUpdated info controls revert/clear filtering. | `session.promptAsync` preserves the previously observed native agent/model/variant and typed text/file parts. Live get/status and outstanding requests are checked before dispatch. |
+| Original `opencode-ai` server plugin | Its actually injected original SDK supplies one bounded `session.messages(limit: 200)` snapshot. Full native message/part events then update by native IDs. OpenCode stores a part's text when the part is complete, so the integration keeps the parts in progress for a view that opens in between, and nothing else of the conversation. A delta whose beginning it has not seen is left out; the complete part brings it. Complete native SessionUpdated info controls revert/clear filtering. | `session.promptAsync` preserves the previously observed native agent/model/variant and typed text/file parts. Live get/status and outstanding requests are checked before dispatch. |
 | Current `@opencode/cli` TUI | The native `data.session.message` loaded window and existing reactive selection effect supply content and hydration. `data.listen` runs after native store updates. There is no second history reader or sampling timer. | `session.prompt` adds a native User inbox item for the captured conversation, with `delivery: "queue"` and `resume: true`. Native queue rules own execution. |
 
 Both advertise `retained_window`, not complete historical coverage. Ordered
@@ -28,28 +28,51 @@ ID group a turn; the current TUI rows expose no turn ID and leave that field
 empty. Large structured values and inline media
 become opaque resources. A provider URI is never interpreted as a host path.
 Media whose bytes are absent from the native loaded window remain explicitly
-unavailable. Host-selected input files are read once with an aggregate 8 MiB bound
-and sent as native data URIs. A remote native server cannot reinterpret a host
-selection as a different file on its own machine.
+unavailable. Host-selected input files are read once and sent as native data
+URIs, whatever their size: what is too large for the model, its provider refuses.
+A remote native server cannot reinterpret a host selection as a different file on
+its own machine.
 
-`session-chat-note@1` lets a host send a note for the model with a message. The
+`session-chat-note@2` lets a host send a note for the model with a message. The
 original server plugin sends it as a `synthetic` text part, which OpenCode
 gives to the model and shows nobody; the chat leaves out every synthetic text,
 OpenCode's own accounts of attached files among them. The prompt of the current
 TUI client is a single text, which has no place for a note, so there a message
 with one is rejected as a whole.
 
-A program confined with `tool-confinement@1` has a configuration of its own and
+`session-chat-interrupt@1` ends the answer of the original server plugin with
+`session.abort`. While a confined OpenCode waits for a tool of the host, the
+plugin keeps the request back until OpenCode has the result, and refuses any
+further call from its `tool.execute.before` hook. The interruption of a message
+that OpenCode has confirmed, but not begun to answer, waits until OpenCode asks
+the model, seen in the hook `chat.params`. When OpenCode is ended while it first
+loads something that an answer needs, it never answers such a message again.
+The request names no answer, so the chat takes the next message only when
+OpenCode has dealt with it.
+The integration for the current TUI client does not offer it, so there it is
+rejected.
+
+A program confined with `tool-confinement@2` has a configuration of its own and
 private directories. It uses the person's sign-ins, and of the person's global
 configuration only `provider`, `model`, `small_model`, `enabled_providers`,
 `disabled_providers`, and the model and variant of the default agent. Project
 configurations and the variables that change OpenCode's configuration have no
 part in it.
 
-The private data directory holds the conversations and the logs, and a hard
-link to the person's `auth.json`. OpenCode writes a renewed sign-in into this
-file, so the person's other sessions have it as well. This needs both
-directories on one volume. Without that, and with a sign-in of the type
+The database is in the host's conversation directory (`OPENCODE_DB`), beside it
+the id of its session. When the host goes on with this conversation, the package
+opens that session, and gives `conversation_unavailable` when OpenCode does not
+have it. OpenCode answers in the directory that it keeps with the session, so the
+package first moves the session to the directory of this launch: the host may have
+moved the conversation. The model gets what was said and what the tools answered from OpenCode.
+The history of `session-chat@2` begins with the launch, and has neither the
+summary with which OpenCode replaces a conversation that is too long for the
+model, nor the message that OpenCode repeats behind it.
+
+The data directory ends with the program. It holds the logs, and a hard link to
+the person's `auth.json`. OpenCode writes a renewed sign-in into this file, so
+the person's other sessions have it as well. This needs both directories on one
+volume. Without that, and with a sign-in of the type
 `wellknown`, which brings a configuration of its server, the launch gives
 `tool_confinement_unavailable`. A key in a variable is found when the
 configuration names the variable, or OpenCode's model list names it for a
@@ -64,7 +87,7 @@ that need no sign-in. One that the person has configured or used is taken, but
 when nothing is set up the chat gives `sign_in_required` instead of taking one.
 
 OpenCode 2 keeps the sign-ins and the conversations in one database, so
-`tool-confinement@1` refuses it for now.
+`tool-confinement@2` refuses it for now.
 
 Nobody can sign in to a confined program. When the error of an answer says that
 the provider did not take the sign-in, the chat accepts no more input and gives
@@ -73,7 +96,7 @@ refused, or Google's reason `API_KEY_INVALID`. A 403 is not taken for it,
 because providers answer the same to a message that they object to.
 
 Any other error of an answer ends a confined turn with a record of the program
-as `tool-confinement@1` describes it, and the chat accepts further input. The
+as `tool-confinement@2` describes it, and the chat accepts further input. The
 text is the provider's sentence from the body of its answer, else OpenCode's
 sentence, else the name of the error. A message without an answer, for example
 for a model that OpenCode does not know, gets the error that OpenCode reports
@@ -140,8 +163,9 @@ renders supported apps through its official MCP Apps SDK bridge and sandbox.
 
 Managed assets include `logonomic_opencode_chat.mjs` alongside the existing
 bridge/wake/TUI modules; package capability is `session-chat@2`. Records retain at
-most 8 MiB / 16384 blocks and 128 pending requests. Resources are capped at 256 /
-64 MiB, with 32 KiB reads. The authenticated transport allows 128 views, 4096 used
+most 8 MiB / 16384 blocks and 128 pending requests. Pictures and files are resources
+and do not count with the records. Resources are capped at 64 MiB in any number, with
+32 KiB reads. The authenticated transport allows 128 views, 4096 used
 view identities and 1024 operation IDs per view. At most 32 operations per view
 can be pending. Private frames and queued writes are capped at 16 MiB. Capacity
 failure is explicit; no admitted operation ID is evicted to make room for a retry.

@@ -28,6 +28,7 @@ constexpr char k_configuration_folder[] = "config";
 constexpr char k_data_folder[]          = "data";
 constexpr char k_temporary_folder[]     = "temporary";
 constexpr char k_sign_ins_file[]        = "auth.json";
+constexpr char k_instruction_file[]     = "instruction.md";
 
 // OpenCode's list of all providers and models has several megabytes.
 constexpr addon::Json_parse_limits k_catalog_limits{64 * 1024 * 1024, 32, 100000, 1024 * 1024};
@@ -44,11 +45,25 @@ fs::path below(const std::string& directory, const char* name)
     return (fs::path(std::u8string(directory.begin(), directory.end())) / name).make_preferred();
 }
 
+std::string path_text(const fs::path& path)
+{
+    const auto text = path.u8string();
+    return {reinterpret_cast<const char*>(text.data()), text.size()};
+}
+
 std::optional<std::string> read_text(const fs::path& file)
 {
     std::ifstream stream(file, std::ios::binary);
     if (!stream) return std::nullopt;
     return std::string{std::istreambuf_iterator<char>(stream), {}};
+}
+
+void write(const fs::path& file, const std::string& text)
+{
+    std::ofstream stream(file, std::ios::binary);
+    stream << text;
+    stream.close();
+    if (!stream) throw std::runtime_error("private_directory_unwritable");
 }
 
 std::optional<addon::Json_value> read_json(const fs::path& file, const addon::Json_parse_limits& limits = {})
@@ -64,6 +79,13 @@ fs::path model_catalog(const addon::Prepare_request& request)
         "XDG_CACHE_HOME", ".cache") / "models.json";
 }
 
+// OpenCode puts the text of the file in its place.
+std::string file_reference(const fs::path& file)
+{
+    const auto path = file.generic_u8string();
+    return "{file:" + std::string(path.begin(), path.end()) + '}';
+}
+
 // A configuration can name files for its values, relative to itself or to the
 // home directory. Neither is the same for the confined program.
 std::string with_absolute_files(const std::string& text, const fs::path& directory, const fs::path& home)
@@ -75,9 +97,8 @@ std::string with_absolute_files(const std::string& text, const fs::path& directo
         const auto name = (*match)[1].str();
         const auto file = name.starts_with("~/") ? home / addon::path_from_utf8(name.substr(2))
             : directory / addon::path_from_utf8(name);
-        const auto path = file.generic_u8string();
         result.append(rest, (*match)[0].first);
-        result += "{file:" + std::string(path.begin(), path.end()) + '}';
+        result += file_reference(file);
         rest = (*match)[0].second;
     }
     return result.append(rest, text.end());
@@ -226,24 +247,25 @@ std::optional<std::string> confinement_refusal(
 
 void confine_environment(addon::Launch_patch& patch, const addon::Prepare_request& request)
 {
-    const auto set_directory = [&patch](const char* name, const fs::path& directory) {
-        const auto path = directory.u8string();
-        patch.set.emplace_back(name, std::string(reinterpret_cast<const char*>(path.data()), path.size()));
+    const auto set_path = [&patch](const char* name, const fs::path& path) {
+        patch.set.emplace_back(name, path_text(path));
     };
     const auto& own = request.tool_confinement->private_directory;
-    set_directory("XDG_CONFIG_HOME", below(own, k_configuration_folder));
-    set_directory("XDG_CACHE_HOME",  below(own, "cache"));
-    // The database, the logs and the input history. OpenCode also reads
+    set_path("XDG_CONFIG_HOME", below(own, k_configuration_folder));
+    set_path("XDG_CACHE_HOME",  below(own, "cache"));
+    // All that OpenCode needs to go on with the conversation.
+    set_path("OPENCODE_DB", below(request.tool_confinement->conversation_directory, "opencode.db"));
+    // The sign-ins, the logs and the input history. OpenCode also reads
     // .opencode in the home directory, and unpacks libraries into the temporary
     // one at every start.
-    const auto& conversation = request.tool_confinement->conversation_directory;
-    set_directory("XDG_DATA_HOME",  below(conversation, k_data_folder));
-    set_directory("XDG_STATE_HOME", below(conversation, "state"));
+    const auto& run = request.tool_confinement->run_directory;
+    set_path("XDG_DATA_HOME",  below(run, k_data_folder));
+    set_path("XDG_STATE_HOME", below(run, "state"));
     for (const auto* name : {"HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"}) {
-        set_directory(name, below(conversation, "home"));
+        set_path(name, below(run, "home"));
     }
     for (const auto* name : {"TEMP", "TMP", "TMPDIR"}) {
-        set_directory(name, below(conversation, k_temporary_folder));
+        set_path(name, below(run, k_temporary_folder));
     }
     for (const auto* name : {
              "OPENCODE_DISABLE_AUTOUPDATE", "OPENCODE_DISABLE_CLAUDE_CODE", "OPENCODE_DISABLE_EXTERNAL_SKILLS",
@@ -256,11 +278,11 @@ void confine_environment(addon::Launch_patch& patch, const addon::Prepare_reques
     patch.set.emplace_back("OPENCODE_DISABLE_FFF", "0");
     // The models that the person's own OpenCode knows, which it keeps current.
     // Without this file OpenCode takes the list that comes with it.
-    set_directory("OPENCODE_MODELS_PATH", model_catalog(request));
+    set_path("OPENCODE_MODELS_PATH", model_catalog(request));
     patch.set.emplace_back("OPENCODE_DISABLE_MODELS_FETCH", "1");
     for (const auto* name : {
              "OPENCODE_AUTH_CONTENT", "OPENCODE_CLI_CONFIG_CONTENT", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR",
-             "OPENCODE_CONFIG_PROJECT_DISABLE", "OPENCODE_CONSOLE_TOKEN", "OPENCODE_DB", "OPENCODE_MODELS_URL",
+             "OPENCODE_CONFIG_PROJECT_DISABLE", "OPENCODE_CONSOLE_TOKEN", "OPENCODE_MODELS_URL",
              "OPENCODE_PERMISSION", "OPENCODE_TEST_HOME", "OPENCODE_TEST_MANAGED_CONFIG_DIR", "OPENCODE_TUI_CONFIG"})
     {
         patch.unset.emplace_back(name);
@@ -269,11 +291,13 @@ void confine_environment(addon::Launch_patch& patch, const addon::Prepare_reques
 
 void prepare_directories(const addon::Prepare_request& request)
 {
-    // OpenCode unpacks its libraries here at each start and leaves them.
-    const auto      temporary = below(request.tool_confinement->conversation_directory, k_temporary_folder);
-    std::error_code still_in_use;
-    fs::remove_all(temporary, still_in_use);
-    fs::create_directories(temporary);
+    fs::create_directories(below(request.tool_confinement->run_directory, k_temporary_folder));
+    fs::create_directories(addon::path_from_utf8(request.tool_confinement->conversation_directory));
+}
+
+void write_instruction(const addon::Prepare_request& request)
+{
+    write(below(request.tool_confinement->run_directory, k_instruction_file), request.title_instruction);
 }
 
 void forgo_plugin_package(const addon::Prepare_request& request, const std::string& version)
@@ -284,30 +308,29 @@ void forgo_plugin_package(const addon::Prepare_request& request, const std::stri
     // download, or fail to get it without the internet. OpenCode takes the
     // package for installed when node_modules exists and the lock file has it.
     const auto directory = below(request.tool_confinement->private_directory, k_configuration_folder) / "opencode";
-    fs::create_directories(directory / "node_modules");
-    std::ofstream lock(directory / "package-lock.json", std::ios::binary);
-    lock << addon::serialize_json(object({
+    const auto name      = directory / "package-lock.json";
+    const auto content   = addon::serialize_json(object({
         {"lockfileVersion", addon::Json_value(3)},
         {"packages", object({{"", object({
             {"dependencies", object({{"@opencode-ai/plugin", addon::Json_value(version)}})},
         })}})},
     }));
-    lock.close();
-    if (!lock) throw std::runtime_error("private_directory_unwritable");
+    fs::create_directories(directory / "node_modules");
+    // Another conversation can be reading it.
+    if (read_text(name) == content) return;
+    write(name, content);
 }
 
 bool take_over_sign_in(const addon::Prepare_request& request, const Persons_choice& person)
 {
-    const auto directory = below(request.tool_confinement->conversation_directory, k_data_folder) / "opencode";
-    fs::create_directories(directory);
-    fs::remove(directory / k_sign_ins_file);
     if (person.sign_ins.empty()) {
         return true;
     }
-    // OpenCode keeps this file beside its database with the conversations, and
-    // writes a renewed sign-in into it. With a second name for the same file the
-    // person's other sessions have the renewed one too, which a copy would take
-    // from them. The host deletes this name with the conversation.
+    const auto directory = below(request.tool_confinement->run_directory, k_data_folder) / "opencode";
+    fs::create_directories(directory);
+    // OpenCode writes a renewed sign-in into this file. With a second name for
+    // the same file the person's other sessions have the renewed one too, which
+    // a copy would take from them. The host deletes this name with the run.
     std::error_code error;
     fs::create_hard_link(person.sign_ins, directory / k_sign_ins_file, error);
     return !error;
@@ -332,11 +355,12 @@ addon::Json_value confined_config(const addon::Prepare_request& request, const P
     for (const auto& argument : server.command) command.push_back(Value(argument));
 
     // The host's server bounds its results. OpenCode would put a long one into a
-    // file, which this agent cannot read.
+    // file, which this agent cannot read. And after a minute it would give up on
+    // a tool and tell the model that it failed, while the host still carries it out.
     const Value unlimited(std::numeric_limits<std::int32_t>::max());
     auto agent = person.agent;
     agent.set("mode",       Value("primary"));
-    agent.set("prompt",     Value(request.title_instruction));
+    agent.set("prompt",     Value(file_reference(below(request.tool_confinement->run_directory, k_instruction_file))));
     agent.set("permission", permission);
     auto result = person.configuration;
     merge(result, object({
@@ -351,17 +375,22 @@ addon::Json_value confined_config(const addon::Prepare_request& request, const P
             {"type",    Value("local")},
             {"enabled", Value(true)},
             {"command", command},
+            {"timeout", unlimited},
         })}})},
     }));
     return result;
 }
 
-addon::Json_value confined_conversation(const Persons_choice& person)
+addon::Json_value confined_conversation(const addon::Prepare_request& request, const Persons_choice& person)
 {
+    const auto& confinement = *request.tool_confinement;
     return object({
-        {"agent",    addon::Json_value(k_confined_agent)},
-        {"recent",   person.recent_models},
-        {"variants", person.variants},
+        {"agent",     addon::Json_value(k_confined_agent)},
+        {"recent",    person.recent_models},
+        {"variants",  person.variants},
+        // Which of the sessions in the database it is.
+        {"file",      addon::Json_value(path_text(below(confinement.conversation_directory, "session")))},
+        {"continues", addon::Json_value(confinement.continue_conversation)},
     });
 }
 

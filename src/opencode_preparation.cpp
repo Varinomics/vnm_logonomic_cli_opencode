@@ -637,6 +637,7 @@ void prepare_confined(
         return;
     }
     forgo_plugin_package(request, launch->version);
+    write_instruction(request);
     patch.argv             = launch->argv;
     patch.tool_confinement = addon::Tool_confinement_acknowledgment{true, {}, {}, person.environment_names};
     const auto& server     = request.tool_confinement->server;
@@ -645,7 +646,7 @@ void prepare_confined(
     }
     prepare_native_input(patch, true, request.session_wake.has_value(), request.session_chat.has_value());
     auto options = managed_plugin_options(patch.session_wake, patch.session_chat);
-    options.set("conversation", confined_conversation(person));
+    options.set("conversation", confined_conversation(request, person));
     patch.set.emplace_back("OPENCODE_CONFIG_CONTENT", with_managed_plugin(confined_config(request, person), options));
     patch.set.emplace_back("OPENCODE_LOGONOMIC_EVENT_RELAY_ENABLED", "1");
     patch.disposition = addon::Launch_disposition{true, true, false};

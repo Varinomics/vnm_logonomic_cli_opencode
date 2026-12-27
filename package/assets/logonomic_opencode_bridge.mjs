@@ -1,9 +1,12 @@
+import { constants } from "node:buffer"
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto"
 import { unlinkSync } from "node:fs"
 import { writeFile } from "node:fs/promises"
 import { createServer } from "node:net"
 
-const max_request_bytes = 524288
+// A chat request is as long as what a person sends. The runtime holds no longer
+// text than this, so nothing beyond it is kept.
+const max_request_bytes = constants.MAX_STRING_LENGTH
 const max_sessions = 128
 const max_receipts = 256
 const max_chat_streams = 128
@@ -137,7 +140,8 @@ export async function create_wake_bridge(native, registration_file) {
       socket.end()
       return
     }
-    const method = { "chat-submit": "submit", "chat-respond": "respond", "chat-app-action": "app_action" }[request.operation]
+    const method = { "chat-submit": "submit", "chat-respond": "respond", "chat-app-action": "app_action",
+      "chat-interrupt": "interrupt" }[request.operation]
     if (!method || typeof held.view[method] !== "function" || !/^[a-f0-9]{32}$/.test(payload.operation_id ?? "")) {
       socket.end('{"result":{"disposition":"rejected","reason":"native_chat_operation_invalid"}}\n')
       return

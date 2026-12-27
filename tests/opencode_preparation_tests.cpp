@@ -114,7 +114,7 @@ void instruction_tests(const fs::path& root)
 
 void confinement_tests(const fs::path& root)
 {
-    // Oracle: tool-confinement@1; what OpenCode does with this configuration is
+    // Oracle: tool-confinement@2; what OpenCode does with this configuration is
     // shown by a native conversation, not here.
     const auto write = [&](const char* name, std::string_view content) {
         const auto file = root / "person" / name;
@@ -143,7 +143,8 @@ void confinement_tests(const fs::path& root)
     {
         request.launch_environment->effective_environment.set(name, addon::Json_value(path_text(root / "person" / folder)));
     }
-    request.tool_confinement   = addon::Tool_confinement_request{path_text(root / "private"), path_text(root / "conversation"),
+    request.tool_confinement   = addon::Tool_confinement_request{path_text(root / "private"),
+        path_text(root / "conversation"), path_text(root / "run"), true,
         {"workshop", {path_text(root / "control_mcp")}, {"find_parts", "propose_order"}}};
 
     const auto person     = opencode::persons_choice(request);
@@ -154,7 +155,8 @@ void confinement_tests(const fs::path& root)
         permission[2].name == "workshop_propose_order", "everything is denied before the host's tools are allowed");
     const auto agent = config.find("default_agent")->as_string();
     require(*config.find("agent")->find(agent)->find("permission") == *config.find("permission") &&
-        config.find("agent")->find(agent)->find("prompt")->as_string() == request.title_instruction,
+        config.find("agent")->find(agent)->find("prompt")->as_string() ==
+            "{file:" + (root / "run/instruction.md").generic_string() + '}',
         "the only agent has the same permissions and the host's instruction");
     require(config.find("agent")->as_object().size() == 1 && config.find("mcp")->as_object().size() == 1 &&
         !config.find("instructions") && !config.find("plugin") && !config.find("theme"),
@@ -167,10 +169,12 @@ void confinement_tests(const fs::path& root)
         options->find("baseURL") && options->find("apiKey")->as_string() == "{env:LOCAL_KEY}" &&
         options->find("note")->as_string() == "{file:" + std::string(note.begin(), note.end()) + '}',
         "the person's settings decide about the model and its provider");
-    const auto conversation = opencode::confined_conversation(person);
+    const auto conversation = opencode::confined_conversation(request, person);
     require(conversation.find("recent")->as_array().size() == 1 &&
         conversation.find("variants")->find("hosted/large")->as_string() == "low",
         "the models that were used last are known where the choice is made");
+    require(native_path(conversation.find("file")->as_string()).parent_path() == root / "conversation" &&
+        conversation.find("continues")->as_boolean(), "the session to go on with is found beside its messages");
     require(person.environment_names == std::vector<std::string>{"LOCAL_KEY", "HOSTED_KEY"},
         "the host learns which variables can hold a key");
 
@@ -183,12 +187,18 @@ void confinement_tests(const fs::path& root)
     for (const auto* name : {"XDG_CONFIG_HOME", "XDG_CACHE_HOME"}) {
         require(folder(name).parent_path() == root / "private", "what OpenCode needs to start again is kept");
     }
+    require(folder("OPENCODE_DB").parent_path() == root / "conversation", "the conversation outlives the program");
     for (const auto* name : {"XDG_DATA_HOME", "XDG_STATE_HOME", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
              "TEMP", "TMP", "TMPDIR"})
     {
-        require(folder(name).parent_path() == root / "conversation", "what OpenCode records can be deleted");
+        require(folder(name).parent_path() == root / "run", "the sign-ins and the logs end with the program");
     }
     opencode::prepare_directories(request);
+    opencode::write_instruction(request);
+    std::ifstream instruction(root / "run/instruction.md", std::ios::binary);
+    require(std::string{std::istreambuf_iterator<char>(instruction), {}} == request.title_instruction,
+        "the instruction can be longer than an environment variable");
+    instruction.close();
     opencode::forgo_plugin_package(request, "1.18.33");
     require(fs::is_directory(folder("TEMP")) &&
         fs::is_directory(folder("XDG_CONFIG_HOME") / "opencode" / "node_modules") &&
@@ -200,11 +210,11 @@ void confinement_tests(const fs::path& root)
         return std::string{std::istreambuf_iterator<char>(stream), {}};
     };
     const auto sign_ins = folder("XDG_DATA_HOME") / "opencode" / "auth.json";
-    require(opencode::take_over_sign_in(request, person) && opencode::take_over_sign_in(request, person) &&
-        read(sign_ins) == read(person.sign_ins), "a second start finds the sign-ins as well");
+    require(opencode::take_over_sign_in(request, person) && read(sign_ins) == read(person.sign_ins),
+        "OpenCode finds the person's sign-ins");
     std::ofstream(sign_ins, std::ios::binary) << "renewed";
-    fs::remove_all(root / "conversation");
-    require(read(person.sign_ins) == "renewed", "a renewed sign-in is the person's, whatever becomes of the conversation");
+    fs::remove_all(root / "run");
+    require(read(person.sign_ins) == "renewed", "a renewed sign-in is the person's when the program has ended");
 
     const auto refusal = [&](std::string command, const char* version = "1.18.33") {
         request.launcher.script_body = std::move(command);

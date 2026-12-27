@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto"
-import { open } from "node:fs/promises"
+import { readFile } from "node:fs/promises"
 import { basename, isAbsolute } from "node:path"
 import { native_chat_record_changes, native_error_sentence } from "./session_chat_native_endpoint.mjs"
 
@@ -42,7 +42,6 @@ const error_sentence = ({ name, data }) => native_error_sentence([data?.response
 
 async function native_inputs(inputs, signal) {
   const result = []
-  let retained = 0
   for (const input of inputs) {
     if (signal.aborted) throw new Error("native_input_cancelled")
     if (input.kind === "text") { result.push({ type: "text", text: input.text }); continue }
@@ -52,23 +51,8 @@ async function native_inputs(inputs, signal) {
     // These are host-selected input paths, not provider resource URIs. Send
     // captured bytes: a remote native server must not reinterpret a host path
     // as a different file on its own machine.
-    const file = await open(input.path, "r")
-    try {
-      const info = await file.stat()
-      if (!info.isFile() || !Number.isSafeInteger(info.size) || retained + info.size > max_state_bytes)
-        throw new Error("native_input_capacity")
-      const chunks = []
-      for (;;) {
-        if (signal.aborted) throw new Error("native_input_cancelled")
-        const chunk = Buffer.alloc(Math.min(65536, max_state_bytes - retained + 1))
-        const { bytesRead } = await file.read(chunk, 0, chunk.length, null)
-        if (!bytesRead) break
-        retained += bytesRead
-        if (retained > max_state_bytes) throw new Error("native_input_capacity")
-        chunks.push(chunk.subarray(0, bytesRead))
-      }
-      result.push({ type: "file", mime, filename: basename(input.path), url: `data:${mime};base64,${Buffer.concat(chunks).toString("base64")}` })
-    } finally { await file.close() }
+    const content = await readFile(input.path, { signal })
+    result.push({ type: "file", mime, filename: basename(input.path), url: `data:${mime};base64,${content.toString("base64")}` })
   }
   return result
 }
@@ -131,6 +115,10 @@ function schema_form(form) {
   return { schema, ui_schema, initial_value, external }
 }
 
+// A file is an attachment of its own. The result that it came with names it.
+const without_bytes = (file, address) => typeof file[address] === "string" && file[address].startsWith("data:")
+  ? { ...file, [address]: undefined } : file
+
 // Every view is one immutable selection. The native integration supplies data;
 // this provider-owned projection never reads a database or transcript path.
 class Rich_view {
@@ -145,6 +133,7 @@ class Rich_view {
     this.native_requests = new Map()
     this.resources = new Map()
     this.resource_keys = new Map()
+    this.shown_media = new Map()
     this.added_resources = []
     this.resource_size = 0
     this.request_revision = 0
@@ -162,7 +151,7 @@ class Rich_view {
     const key = hash(Buffer.concat([Buffer.from(mime_type), value]))
     const previous = this.resource_keys.get(key)
     if (previous) return previous
-    if (value.length > max_resource_bytes || this.resource_size + value.length > max_resource_bytes || this.resources.size >= 256) throw new Error("native_chat_resource_capacity")
+    if (value.length > max_resource_bytes || this.resource_size + value.length > max_resource_bytes) throw new Error("native_chat_resource_capacity")
     const reference = { id: randomBytes(16).toString("hex"), version: key, mime_type, byte_length: value.length }
     this.resources.set(reference.id, { reference, value })
     this.resource_keys.set(key, reference)
@@ -183,12 +172,17 @@ class Rich_view {
   media(message, suffix, uri, mime, name) {
     const kind = mime?.startsWith("image/") ? "image" : mime?.startsWith("audio/") ? "audio" : mime?.startsWith("video/") ? "video" : "file"
     const result = record(message, suffix, kind, "", { label: label(name) })
+    // A conversation can have many pictures, and every piece of an answer shows
+    // all of it again.
+    const shown = this.shown_media.get(result.id)
+    if (shown && shown.uri === uri && shown.mime === mime) { result.resource = shown.reference; return result }
     const match = typeof uri === "string" ? /^data:([^;,]+);base64,([A-Za-z0-9+/]*={0,2})$/.exec(uri) : undefined
     if (!match || match[2].length % 4 !== 0 || Buffer.from(match[2], "base64").toString("base64") !== match[2]) {
       result.data = { unavailable_reason: "native_media_bytes_unavailable", mime_type: mime ?? "application/octet-stream" }
       return result
     }
     result.resource = this.resource(Buffer.from(match[2], "base64"), mime || match[1])
+    this.shown_media.set(result.id, { uri, mime, reference: result.resource })
     return result
   }
 
@@ -233,7 +227,7 @@ class Rich_view {
   reset() {
     ++this.generation
     this.records.clear(); this.order = []; this.requests.clear(); this.native_requests.clear()
-    this.resources.clear(); this.resource_keys.clear(); this.added_resources = []; this.resource_size = 0
+    this.resources.clear(); this.resource_keys.clear(); this.shown_media.clear(); this.added_resources = []; this.resource_size = 0
     this.widgets.clear(); this.widget_failures.clear(); this.loading_widgets.clear()
   }
 
@@ -246,7 +240,7 @@ class Rich_view {
     this.closed = true
     ++this.generation
     this.owner.views.delete(this.id)
-    this.resources.clear(); this.resource_keys.clear(); this.widgets.clear(); this.widget_failures.clear(); this.native_requests.clear()
+    this.resources.clear(); this.resource_keys.clear(); this.shown_media.clear(); this.widgets.clear(); this.widget_failures.clear(); this.native_requests.clear()
   }
 
   read_resource(request) {
@@ -291,7 +285,14 @@ class Rich_view {
 export function create_legacy_chat(client, native) {
   if (typeof client?.session?.messages !== "function") return
   const owner = { views: new Map(), disposed: false }
-  const observed = new Map()
+  // The parts that OpenCode has begun and not completed, with the text so far.
+  // It stores that text only with the complete part, so a view that opens in
+  // between cannot read it. Everything else is read when a view opens.
+  const writing = new Map()
+  // The last message by session, for the events that end an answer without naming it.
+  const latest = new Map()
+  // Why messages have no answer, by message. OpenCode reports that once and does not store it.
+  const failures = new Map()
   const pending = new Map()
   const reverts = new Map()
   // By session: OpenCode takes no message during a turn. "asked" stands from a
@@ -301,45 +302,82 @@ export function create_legacy_chat(client, native) {
   // The answers that have ended without saying how, by session. OpenCode is idle
   // before it has written down or reported why one failed.
   const ending = new Map()
-  let retained_bytes = 0
-  let lost = false
+  // The answers that a person has ended, by session: "asked", then "told" when
+  // OpenCode has the request.
+  const interrupted = new Map()
+  // The sessions for whose present answer OpenCode has asked the model. It loads
+  // some things only when an answer first needs them. When that answer is ended
+  // while it loads, none that needs them ever comes.
+  const asked_model = new Set()
+  // The host's tools that a confined OpenCode calls, by the identity of the call,
+  // until it has their result. A call that came after the end of the answer was
+  // refused, and stays here because its part does not say that.
+  const calls = new Map()
 
   const root = (id) => native.sessions().includes(id)
   // Nobody can sign in to a confined program or give it another key.
   const needs_sign_in = (view) => native.confined &&
-    view.rows.some(({ info }) => info.error && key_refused(info.error))
+    [...view.messages.values()].some(({ info }) => info?.error && key_refused(info.error))
   // OpenCode reports errors in its terminal, which nobody sees when it is confined.
   const reported = (error) => native.confined && error && error.name !== "MessageAbortedError" && !key_refused(error)
-  function observed_session(id) {
-    let rows = observed.get(id)
-    if (!rows) {
-      if (observed.size >= 128) { lost = true; return }
-      rows = new Map()
-      observed.set(id, rows)
+  const message_of = ({ info, part, messageID }) => info?.id ?? part?.messageID ?? messageID
+  function remember(id, { type, properties: value }) {
+    const message_id = message_of(value)
+    switch (type) {
+      case "message.updated":
+        if (!(latest.get(id)?.id > message_id))
+          latest.set(id, { id: message_id, role: value.info.role, completed: Boolean(value.info.time?.completed) })
+        break
+      case "message.removed":
+        if (latest.get(id)?.id === message_id) latest.delete(id)
+        failures.delete(message_id)
+        break
+      case "message.part.updated":
+        if (value.part.time?.start && !value.part.time.end) writing.set(value.part.id, copy(value.part))
+        else writing.delete(value.part.id)
+        break
+      case "message.part.removed": writing.delete(value.partID); break
+      case "message.part.delta": writing.get(value.partID)[value.field] += value.delta; break
+      default: break
     }
-    return rows
+    if (type === "message.removed" || value.info?.time?.completed) {
+      if (ending.get(id) === message_id) ending.delete(id)
+      for (const [part_id, part] of writing) if (part.messageID === message_id) writing.delete(part_id)
+    }
   }
-  function merge_live(rows, id) {
-    const result = new Map(rows.map((row) => [row.info.id, copy(row)]))
-    for (const [message_id, observed] of observed_session(id) ?? []) {
-      const current = result.get(message_id) ?? { info: observed.info, parts: [] }
-      if (!current.info && !observed.info) continue
-      if (observed.info) current.info = copy(observed.info)
-      current.failure = observed.failure
-      const parts = new Map(current.parts.map((part) => [part.id, part]))
-      for (const [part_id, part] of observed.parts) {
-        if (part === null) parts.delete(part_id)
-        else parts.set(part_id, copy(part))
-      }
-      current.parts = [...parts.values()]
-      if (observed.removed) result.delete(message_id)
-      else result.set(message_id, current)
+  function apply(messages, { type, properties: value }) {
+    const message_id = message_of(value)
+    if (type === "message.removed") { messages.delete(message_id); return }
+    if (!messages.has(message_id)) messages.set(message_id, { info: undefined, parts: new Map() })
+    const message = messages.get(message_id)
+    switch (type) {
+      case "message.updated":      message.info = value.info; break
+      case "message.part.updated": message.parts.set(value.part.id, value.part); break
+      case "message.part.removed": message.parts.delete(value.partID); break
+      case "message.part.delta":   message.parts.get(value.partID)[value.field] += value.delta; break
+      default: break
     }
-    return [...result.values()].sort((left, right) => (left.info.time?.created ?? 0) - (right.info.time?.created ?? 0) || left.info.id.localeCompare(right.info.id))
+  }
+  // When a conversation gets too long for the model, OpenCode puts a summary in
+  // its place, and then can repeat the message that did not fit. A person whose
+  // program is confined reads what was said and nothing of this.
+  function shown_messages(messages) {
+    if (!native.confined) return messages
+    let overflow = false, repeats = false
+    return messages.flatMap((message) => {
+      const { info, parts } = message
+      const start = parts.find(({ type }) => type === "compaction")
+      if (start) { overflow = start.overflow === true; return [] }
+      if (info.role === "assistant" && info.summary) { repeats = overflow && !info.error; return [{ ...message, parts: [] }] }
+      if (info.role === "user" && repeats) { repeats = false; return [] }
+      return [message]
+    })
   }
   function native_records(view) {
     const revert = reverts.get(view.session_id)
-    return view.rows.flatMap(({ info, parts, failure }) => {
+    const messages = [...view.messages.values()].filter(({ info }) => info).sort((left, right) =>
+      (left.info.time?.created ?? 0) - (right.info.time?.created ?? 0) || left.info.id.localeCompare(right.info.id))
+    return shown_messages(messages.map(({ info, parts }) => ({ info, parts: [...parts.values()] }))).flatMap(({ info, parts }) => {
       if (revert) {
         if (info.id > revert.messageID || info.id === revert.messageID && !revert.partID) return []
         if (info.id === revert.messageID) {
@@ -349,26 +387,33 @@ export function create_legacy_chat(client, native) {
         }
       }
       const message = { id: info.id, role: info.role, turn_id: info.role === "assistant" ? info.parentID ?? "" : info.id }
-      const error = info.error ?? failure
+      const error = info.error ?? failures.get(info.id)?.error
       const notice = reported(error) ? [error_record(message, error)] : []
+      // OpenCode writes one part after the other, so only the last was cut off.
+      const aborted = info.error?.name === "MessageAbortedError"
+      const cut_off = aborted && parts.findLast(({ type }) => ["text", "reasoning", "tool"].includes(type))
       return parts.flatMap((part) => {
         // Text for the model alone: a note of the host, or OpenCode's own
         // account of an attached file. OpenCode does not show it either.
         if (part.type === "text" && part.synthetic) return []
-        const state = info.error ? "failed" : part.time?.end || info.time?.completed ? "completed" : info.role === "assistant" ? "in_progress" : "completed"
+        const state = part === cut_off ? "cancelled" : info.error && !aborted ? "failed" : part.time?.end || info.time?.completed ? "completed" : info.role === "assistant" ? "in_progress" : "completed"
         if (part.type === "text" || part.type === "reasoning") return [view.data(record(message, part.id,
           part.type === "text" ? "markdown" : "reasoning", part.text, { state }), part.metadata ? { metadata: part.metadata } : {})]
         if (part.type === "file") return [view.media(message, part.id, part.url, part.mime, part.filename)]
         // The bounds of one model call within a turn are no content of the conversation.
         if (part.type === "step-start" || part.type === "step-finish") return []
         if (part.type !== "tool") return [view.data(record(message, part.id, "tool_result", "", { label: label(part.type) }), part)]
+        const call_state = part.state.status === "completed" ? "completed" : part.state.status !== "error" ? "in_progress"
+          : part.state.metadata?.interrupted || calls.get(part.callID)?.refused ? "cancelled" : "failed"
         const call = view.data(record(message, `${part.id}:call`, "tool_call", "", { label: label(part.tool), tool_call_id: part.callID,
-          state: part.state.status === "error" ? "failed" : part.state.status === "completed" ? "completed" : "in_progress" }), { input: part.state.input, metadata: part.state.metadata ?? {} })
+          state: call_state }), { input: part.state.input, metadata: part.state.metadata ?? {} })
         const result = [call]
         if (part.state.status === "completed" || part.state.status === "error") {
+          const attachments = part.state.attachments ?? []
           result.push(view.data(record(message, `${part.id}:result`, "tool_result", part.state.output ?? "", {
-            state: call.state, tool_call_id: part.callID, label: label(part.tool) }), part.state))
-          for (const [index, attachment] of (part.state.attachments ?? []).entries()) result.push(view.media(message,
+            state: call.state, tool_call_id: part.callID, label: label(part.tool) }),
+            { ...part.state, ...(attachments.length ? { attachments: attachments.map((file) => without_bytes(file, "url")) } : {}) }))
+          for (const [index, attachment] of attachments.entries()) result.push(view.media(message,
             `${part.id}:file:${index}`, attachment.url, attachment.mime, attachment.filename))
         }
         return result
@@ -393,8 +438,8 @@ export function create_legacy_chat(client, native) {
     return result
   }
   function capture(view, reset = false) {
-    if (view.closed || view.loading) return
-    if (lost || !root(view.session_id)) { view.fail("native_session_source_unavailable"); return }
+    if (view.closed || !view.messages) return
+    if (!root(view.session_id)) { view.fail("native_session_source_unavailable"); return }
     try {
       if (reset) view.reset()
       const features = ["text", "markdown", "reasoning", "tools", "image", "audio", "video", "file", "resources"].map((id) => feature(id))
@@ -406,7 +451,8 @@ export function create_legacy_chat(client, native) {
       view.publish(native_records(view), native_requests(view), {
         history_complete: true, history_coverage: view.history_coverage, features,
         ...(needs_sign_in(view) ? { input_available: false, input_reason: "sign_in_required" }
-          : busy.get(view.session_id) || ending.has(view.session_id) ? { input_available: false, input_reason: "native_turn_busy" }
+          : busy.get(view.session_id) || ending.has(view.session_id) || interrupted.has(view.session_id)
+            ? { input_available: false, input_reason: "native_turn_busy" }
           : native.context(view.session_id) ? { input_available: true }
           : { input_available: false, input_reason: "native_turn_context_unavailable" }),
       }, reset)
@@ -415,16 +461,39 @@ export function create_legacy_chat(client, native) {
       view.fail(error?.message === "native_chat_resource_capacity" ? error.message : "native_chat_projection_unavailable")
     }
   }
+  function set_idle(id) {
+    busy.set(id, false)
+    asked_model.delete(id)
+    if (interrupted.get(id) === "asked") interrupted.delete(id)
+  }
   function set_busy(id, value) {
-    busy.set(id, value)
+    if (value) busy.set(id, value)
+    else set_idle(id)
     for (const view of [...owner.views.values()]) if (view.session_id === id) capture(view)
   }
-  // OpenCode reports a failure right after it is idle. One that it has not
-  // reported when it answers another request does not come.
-  async function await_report(id, message_id) {
+  // What OpenCode has not reported of a turn when it answers another request
+  // does not come.
+  async function await_reports() {
     try { await client.session.status({ throwOnError: true }) } catch { /* It has had the time all the same. */ }
+  }
+  // OpenCode reports a failure right after it is idle.
+  async function await_failure(id, message_id) {
+    await await_reports()
     if (ending.get(id) !== message_id) return
     ending.delete(id)
+    for (const view of [...owner.views.values()]) if (view.session_id === id) capture(view)
+  }
+  // What a tool of the host does cannot be taken back. OpenCode, and with it the
+  // model, has to know of it before the answer ends. The request names no answer:
+  // when this one has ended by itself meanwhile, OpenCode ends whatever it does
+  // then. So it is given nothing until it has dealt with the request.
+  async function end_answer(id) {
+    if (interrupted.get(id) !== "asked" || busy.get(id) !== true || !asked_model.has(id) ||
+        [...calls.values()].some(({ session_id, refused }) => session_id === id && !refused)) return
+    interrupted.set(id, "told")
+    try { await client.session.abort({ path: { id }, throwOnError: true }) } catch { /* The answer goes on. */ }
+    await await_reports()
+    interrupted.delete(id)
     for (const view of [...owner.views.values()]) if (view.session_id === id) capture(view)
   }
   function update(event) {
@@ -432,28 +501,30 @@ export function create_legacy_chat(client, native) {
     const id = value?.sessionID ?? value?.info?.sessionID ?? value?.part?.sessionID ?? value?.info?.id
     if (!identity(id)) return
     if (event.type === "session.deleted") {
-      for (const row of observed.get(id)?.values() ?? []) retained_bytes -= bytes({ info: row.info, parts: [...row.parts] })
-      observed.delete(id)
+      latest.delete(id)
       reverts.delete(id)
       busy.delete(id)
       ending.delete(id)
-      for (const [key, request] of pending) if (request.sessionID === id) pending.delete(key)
+      interrupted.delete(id)
+      for (const [call_id, { session_id }] of calls) if (session_id === id) calls.delete(call_id)
+      for (const held of [writing, failures, pending])
+        for (const [key, { sessionID }] of held) if (sessionID === id) held.delete(key)
       for (const view of owner.views.values()) if (view.session_id === id) view.fail("native_session_deleted")
       return
     }
-    const last = [...observed.get(id)?.values() ?? []].findLast((row) => row.info && !row.removed)
-    const unfinished = last?.info.role === "assistant" && !last.info.time?.completed
+    const last = latest.get(id)
+    const unfinished = last?.role === "assistant" && !last.completed
     if (event.type === "session.status") {
       const idle = value.status?.type === "idle"
-      if (idle && busy.get(id) && unfinished && !last.failure && !ending.has(id)) {
-        ending.set(id, last.info.id)
-        void await_report(id, last.info.id)
+      if (idle && busy.get(id) && unfinished && !failures.has(last.id) && !ending.has(id)) {
+        ending.set(id, last.id)
+        void await_failure(id, last.id)
       }
-      busy.set(id, !idle)
+      if (idle) set_idle(id)
+      else busy.set(id, true)
     }
     let reset = false
     if (["session.created", "session.updated"].includes(event.type) && value.info?.id === id && !value.info.parentID) {
-      if (!observed_session(id)) { for (const view of [...owner.views.values()]) view.fail("native_chat_retained_capacity"); return }
       const revert = copy(value.info.revert ?? null)
       reset = JSON.stringify(reverts.get(id) ?? null) !== JSON.stringify(revert)
       reverts.set(id, revert)
@@ -465,44 +536,29 @@ export function create_legacy_chat(client, native) {
       // has an answer that failed before the model was asked for it: OpenCode is
       // idle then and leaves it as it is. While it has only been asked, it has
       // not begun another one.
-      if (unfinished && busy.get(id) === true) ending.set(id, last.info.id)
+      if (unfinished && busy.get(id) === true) ending.set(id, last.id)
       else {
-        if ((unfinished || last?.info.role === "user") && reported(value.error)) last.failure ??= copy(value.error)
+        if ((unfinished || last?.role === "user") && reported(value.error) && !failures.has(last.id))
+          failures.set(last.id, { sessionID: id, error: copy(value.error) })
         ending.delete(id)
       }
-      if (busy.get(id) === "asked") busy.set(id, false)
+      if (busy.get(id) === "asked") set_idle(id)
     }
-    const message_id = value.info?.role ? value.info.id : value.part?.messageID ?? value.messageID
-    if (identity(message_id) && event.type.startsWith("message.")) {
-      const rows = observed_session(id)
-      if (!rows) { for (const view of [...owner.views.values()]) view.fail("native_chat_retained_capacity"); return }
-      const row = rows.get(message_id) ?? { info: undefined, parts: new Map(), removed: false }
-      const before = bytes({ info: row.info, parts: [...row.parts] })
-      if (event.type === "message.updated") { row.info = copy(value.info); row.removed = false }
-      if (event.type === "message.removed") row.removed = true
-      if (event.type === "message.part.updated" && identity(value.part?.id)) row.parts.set(value.part.id, copy(value.part))
-      if (event.type === "message.part.removed") row.parts.set(value.partID, null)
-      if (event.type === "message.part.delta") {
-        const part = row.parts.get(value.partID)
-        // The native Part.Updated start establishes the complete prefix. An
-        // unknown delta cannot be appended to an HTTP snapshot that may already
-        // contain it, so loss revokes the view until a new explicit activation.
-        if (!part || typeof part[value.field] !== "string" || typeof value.delta !== "string") lost = true
-        else part[value.field] += value.delta
-      }
-      if (ending.get(id) === message_id && (row.removed || row.info?.time?.completed)) ending.delete(id)
-      retained_bytes += bytes({ info: row.info, parts: [...row.parts] }) - before
-      rows.set(message_id, row)
-      if (retained_bytes > max_state_bytes || rows.size > 16384) lost = true
-    }
-    if (["permission.updated", "permission.asked", "question.asked"].includes(event.type) && identity(value.id)) {
-      if (pending.size >= 128 && !pending.has(value.id)) lost = true
-      else pending.set(value.id, { ...copy(value), kind: event.type.startsWith("permission.") ? "approval" : "choice" })
-    }
+    const of_message = event.type.startsWith("message.") && identity(message_of(value))
+    // A piece whose beginning is unknown has no place in the text that a view has
+    // read. The complete part brings it.
+    if (event.type === "message.part.delta" && typeof writing.get(value.partID)?.[value.field] !== "string") return
+    if (of_message) remember(id, event)
+    if (event.type === "message.part.updated" && ["completed", "error"].includes(value.part.state?.status) &&
+        !calls.get(value.part.callID)?.refused) calls.delete(value.part.callID)
+    void end_answer(id)
+    if (["permission.updated", "permission.asked", "question.asked"].includes(event.type) && identity(value.id))
+      pending.set(value.id, { ...copy(value), kind: event.type.startsWith("permission.") ? "approval" : "choice" })
     if (["permission.replied", "question.replied", "question.rejected"].includes(event.type)) pending.delete(value.requestID ?? value.permissionID ?? value.id)
     for (const view of [...owner.views.values()]) {
-      if (view.session_id !== id || view.loading) continue
-      view.rows = merge_live(view.rows, id)
+      if (view.session_id !== id) continue
+      if (of_message && view.messages) apply(view.messages, copy(event))
+      else if (of_message) view.missed.push(copy(event))
       capture(view, reset)
     }
   }
@@ -514,14 +570,15 @@ export function create_legacy_chat(client, native) {
         if (reason) return { available: false, reason }
       } catch { return { available: false, reason: "native_session_creation_failed" } }
       const id = native.selected() ?? native.sessions()[0]
-      return root(id) && !lost ? { available: true, candidates: [{ id, title: "" }], more: false, cursor: "" }
+      return root(id) ? { available: true, candidates: [{ id, title: "" }], more: false, cursor: "" }
         : { available: false, reason: "native_session_source_unavailable" }
     },
     async open(request, emit) {
-      if (lost || owner.disposed || !root(request.conversation_id)) return
+      if (owner.disposed || !root(request.conversation_id)) return
       const view = new Rich_view(owner, request.stream_id, request.conversation_id, emit)
-      view.rows = []
-      view.loading = true
+      // What happens while the messages are read is applied to them afterwards.
+      view.missed = [...writing.values()].filter(({ sessionID }) => sessionID === view.session_id)
+        .map((part) => ({ type: "message.part.updated", properties: { part: copy(part) } }))
       owner.views.set(view.id, view)
       try {
         const [response, selected, status] = await Promise.all([
@@ -529,13 +586,16 @@ export function create_legacy_chat(client, native) {
           client.session.get({ path: { id: view.session_id }, throwOnError: true }),
           client.session.status({ throwOnError: true }),
         ])
-        if (view.closed || lost || response.error || !Array.isArray(response.data) || bytes(response.data) > max_state_bytes ||
-            selected.error || selected.data?.id !== view.session_id || selected.data.parentID || status.error) { view.close(); return }
+        if (view.closed || response.error || !Array.isArray(response.data) || selected.error ||
+            selected.data?.id !== view.session_id || selected.data.parentID || status.error) { view.close(); return }
         if (!reverts.has(view.session_id)) reverts.set(view.session_id, copy(selected.data.revert ?? null))
         if (!busy.has(view.session_id)) busy.set(view.session_id, (status.data?.[view.session_id]?.type ?? "idle") !== "idle")
-        view.rows = merge_live(response.data, view.session_id)
-        view.history_coverage = response.data.length < history_window ? "complete" : "retained_window"
-        view.loading = false
+        // The host of a confined program has what was said before this launch.
+        const earlier = native.last_earlier_message()
+        view.messages = new Map(response.data.filter(({ info }) => info.id > earlier).map(({ info, parts }) =>
+          [info.id, { info, parts: new Map(parts.map((part) => [part.id, part])) }]))
+        for (const event of view.missed.splice(0)) apply(view.messages, event)
+        view.history_coverage = response.data.length < history_window || view.messages.size < response.data.length ? "complete" : "retained_window"
       } catch { view.close(); return }
       view.submit = async (request, signal, mark) => {
         const context = native.context(view.session_id)
@@ -549,7 +609,8 @@ export function create_legacy_chat(client, native) {
         if (view.closed || native.generation(view.session_id) !== generation || session.error || session.data?.id !== view.session_id || session.data.parentID || status.error ||
             [...pending.values()].some((item) => item.sessionID === view.session_id)) return view.response(rejected("native_state_changed"))
         // OpenCode ends a turn shortly after its last answer is complete.
-        if ((status.data?.[view.session_id]?.type ?? "idle") !== "idle" || busy.get(view.session_id) === "asked")
+        if ((status.data?.[view.session_id]?.type ?? "idle") !== "idle" || busy.get(view.session_id) === "asked" ||
+            interrupted.has(view.session_id))
           return view.response(rejected("native_turn_busy"))
         let parts
         try { parts = await native_inputs(request.inputs, signal) }
@@ -568,6 +629,14 @@ export function create_legacy_chat(client, native) {
           if (!taken && busy.get(view.session_id) === "asked") set_busy(view.session_id, false)
         }
         return view.response(taken ? accepted(request.operation_id) : { disposition: "uncertain", reason: "native_prompt_receipt_invalid" })
+      }
+      view.interrupt = async (request) => {
+        const id = view.session_id
+        if (view.closed || !busy.get(id)) return view.response(unavailable("native_turn_idle"))
+        // OpenCode ends nothing while it has not yet begun the turn.
+        if (!interrupted.has(id)) interrupted.set(id, "asked")
+        void end_answer(id)
+        return view.response(accepted(request.operation_id))
       }
       view.respond = async (request, signal, mark) => {
         const held = view.requests.get(request.request_id)
@@ -594,13 +663,27 @@ export function create_legacy_chat(client, native) {
         title: "", features: [], input_available: false, input_reason: "native_history_loading" }, start: () => capture(view, true) }
     },
     event: update,
+    // OpenCode asks for a title beside the first answer, while that one loads.
+    before_model(session_id, agent) {
+      if (agent === "title") return
+      asked_model.add(session_id)
+      void end_answer(session_id)
+    },
+    // Throws when the host's tool is not to be run.
+    before_tool(session_id, call_id) {
+      if (!native.confined) return
+      const refused = interrupted.has(session_id)
+      calls.set(call_id, { session_id, refused })
+      if (refused) throw new Error("The answer was ended before this call. Nothing was done.")
+    },
     context_changed(id) {
       for (const view of owner.views.values()) if (view.session_id === id) capture(view)
     },
     dispose() {
       owner.disposed = true
       for (const view of [...owner.views.values()]) view.fail("native_runtime_closed")
-      observed.clear(); pending.clear(); reverts.clear()
+      writing.clear(); latest.clear(); failures.clear(); pending.clear(); reverts.clear()
+      interrupted.clear(); asked_model.clear(); calls.clear()
     },
   }
 }
@@ -710,12 +793,14 @@ export function create_tui_chat(context, selection) {
           if (held && (JSON.stringify(held.origin) !== JSON.stringify(part.state.metadata?.mcpApp) ||
               held.location.directory !== locations.get(row.id)?.directory)) throw new Error("native_widget_origin_changed")
           if (!view.widgets.has(key)) void load_widget(view, row, part, locations.get(row.id))
+          const content = part.state.content ?? []
           result.push(view.data(record(row, `result:${part.id}`, "tool_result", "", {
             tool_call_id: part.id, state: call.state, label: label(part.name) }),
-            { ...part.state, ...(view.widget_failures.has(key) ? { app_unavailable_reason: view.widget_failures.get(key) } : {}) }))
-          for (const [ordinal, content] of (part.state.content ?? []).entries()) {
-            if (content.type === "text") result.push(record(row, `result:${part.id}:${ordinal}`, "markdown", content.text, { tool_call_id: part.id }))
-            if (content.type === "file") result.push(view.media(row, `result:${part.id}:${ordinal}`, content.uri, content.mime, content.name))
+            { ...part.state, ...(content.length ? { content: content.map((item) => without_bytes(item, "uri")) } : {}),
+              ...(view.widget_failures.has(key) ? { app_unavailable_reason: view.widget_failures.get(key) } : {}) }))
+          for (const [ordinal, item] of content.entries()) {
+            if (item.type === "text") result.push(record(row, `result:${part.id}:${ordinal}`, "markdown", item.text, { tool_call_id: part.id }))
+            if (item.type === "file") result.push(view.media(row, `result:${part.id}:${ordinal}`, item.uri, item.mime, item.name))
           }
           if (view.widgets.has(key)) result.push(copy(view.widgets.get(key).record))
         }

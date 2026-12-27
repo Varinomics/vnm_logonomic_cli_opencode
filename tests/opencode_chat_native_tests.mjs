@@ -93,7 +93,7 @@ async function legacy_contract() {
       "the injected original SDK cannot advertise its newer sibling's Apps client")
     // Full Part.Updated establishes the prefix; subsequent native deltas need
     // no history fetch, export helper or SQLite projection.
-    event("message.part.updated", { part: native_rows[0].parts[0] })
+    event("message.part.updated", { part: { ...native_rows[0].parts[0], time: { start: 1 } } })
     event("message.part.delta", { sessionID: "ses_primary", messageID: "msg_10", partID: "part_1", field: "text", delta: " Δ" })
     await view.until(({ records }) => [...records.values()].some(item => item.text === "Native **prefix** Δ"))
     assert.equal(snapshots, 1)
@@ -126,6 +126,13 @@ async function legacy_contract() {
     assert.equal(between.disposition, "rejected")
     assert.equal(between.reason, "native_turn_busy")
     event("session.status", { sessionID: "ses_primary", status: { type: "busy" } })
+    event("session.status", { sessionID: "ses_primary", status: { type: "idle" } })
+    await view.until(waits)
+    const long_text = "x".repeat(20 * 1024 * 1024)
+    assert.equal((await send(binding, "chat-submit", { ...input, operation_id: id(9),
+      inputs: [{ kind: "text", text: long_text }] })).result.disposition, "accepted")
+    assert(prompts.pop().body.parts[0].text === long_text, "a long message reaches OpenCode whole")
+    await view.until(works)
     event("session.status", { sessionID: "ses_primary", status: { type: "idle" } })
     await view.until(waits)
     event("message.updated", { info: { ...native_rows[0].info, error: { name: "APIError", data: { statusCode: 401 } } } })
@@ -169,9 +176,130 @@ async function legacy_contract() {
     event("session.updated", { info: { id: "ses_primary" } })
     await view.until(({ records, event }) => event.reset && records.size === 2)
     assert.equal(snapshots, 1, "native revert/clear operates on held native data")
-    event("message.part.delta", { sessionID: "ses_primary", messageID: "unknown", partID: "missing-prefix", field: "text", delta: "unsafe overlap" })
-    assert.equal((await watch.next()).unavailable, "native_session_source_unavailable",
-      "an unobserved delta prefix cannot be guessed from a possibly newer HTTP snapshot")
+    event("message.part.delta", { sessionID: "ses_primary", messageID: "msg_10", partID: "part_2", field: "text", delta: "unsafe overlap" })
+    event("message.part.updated", { part: { ...native_rows[0].parts[1], text: "The complete thought" } })
+    await view.until(({ records }) => {
+      const texts = [...records.values()].map(({ text }) => text)
+      assert(!texts.some(text => text.includes("unsafe overlap")), "a piece whose beginning is unknown is not appended to what was read")
+      return texts.includes("The complete thought")
+    })
+  } finally { watch?.socket.destroy(); await native.dispose() }
+}
+
+// What happens in OpenCode while nobody looks at the chat is no reason to refuse
+// it later. OpenCode stores the text of a part when the part is complete, so
+// what has been written of it before can only come from its events.
+async function long_running_contract() {
+  const rows = [], acquisition = { ready: undefined }
+  const client = { session: {
+    messages: async () => { await acquisition.ready; return { data: structuredClone(rows) } },
+    get: async ({ path }) => ({ data: { id: path.id } }),
+    status: async () => ({ data: { ses_primary: { type: "busy" } } }),
+    promptAsync: async () => ({}),
+  } }
+  const registration = join(root, "long_running.json"), native = await create_session_wake(client, registration)
+  const event = (type, properties) => native.event({ type, properties })
+  const binding = JSON.parse(await readFile(registration, "utf8"))
+  const watches = []
+  const look = async number => {
+    const watch = await open(binding, "chat-open", { stream_id: id(number), conversation_id: "ses_primary" })
+    watches.push(watch)
+    assert.equal((await watch.next()).result.conversation_id, "ses_primary")
+    return projection(watch)
+  }
+  const texts = view => [...view.records.values()].map(({ text }) => text)
+  const message = (info, part) => {
+    const parts = part ? [{ ...part, messageID: info.id, sessionID: info.sessionID }] : []
+    event("message.updated", { info })
+    for (const value of parts) event("message.part.updated", { part: value })
+    return { info, parts }
+  }
+  const write = (partID, delta) => event("message.part.delta",
+    { sessionID: "ses_primary", messageID: "msg_9000", partID, field: "text", delta })
+  try {
+    event("session.created", { info: { id: "ses_primary" } })
+    // Ten long tool results, 10 MiB, in an earlier part of the conversation ...
+    for (let number = 0; number < 10; ++number) message(
+      { id: `msg_${1000 + number}`, role: "assistant", sessionID: "ses_primary", time: { created: number, completed: number } },
+      { id: `part_${number}`, type: "tool", tool: "read", callID: `call_${number}`,
+        state: { status: "completed", input: {}, output: "x".repeat(1024 * 1024) } })
+    // ... and 200 tasks that OpenCode has given to agents of its own.
+    for (let number = 0; number < 200; ++number) {
+      event("session.created", { info: { id: `ses_task_${number}`, parentID: "ses_primary" } })
+      message({ id: `msg_task_${number}`, role: "user", sessionID: `ses_task_${number}`, time: { created: number } })
+    }
+
+    rows.push(message({ id: "msg_9000", role: "assistant", sessionID: "ses_primary", time: { created: 9000 } },
+      { id: "part_text", type: "text", text: "", time: { start: 1 } }))
+    write("part_text", "Written before ")
+    assert.equal((await send(binding, "chat-list", { limit: 32, cursor: "" })).result.candidates?.[0].id, "ses_primary")
+
+    let deliver
+    acquisition.ready = new Promise(resolve => { deliver = resolve })
+    const first = look(1)
+    await new Promise(resolve => setTimeout(resolve, 50))
+    write("part_text", "and while ")
+    deliver()
+    const view = await first
+    await view.until(() => texts(view).includes("Written before and while "))
+    write("part_text", "it is open.")
+    await view.until(() => texts(view).includes("Written before and while it is open."))
+
+    // A second view has the same, and each of them takes a piece only once.
+    const second = await look(2)
+    await second.until(() => texts(second).includes("Written before and while it is open."))
+    write("part_text", " End")
+    for (const each of [view, second]) await each.until(() => texts(each).includes("Written before and while it is open. End"))
+
+    const text = { ...rows[0].parts[0], text: "The complete text.", time: { start: 1, end: 2 } }
+    event("message.part.updated", { part: text })
+    await view.until(() => texts(view).includes("The complete text."))
+    event("message.part.removed", { sessionID: "ses_primary", messageID: "msg_9000", partID: "part_text" })
+    await view.until(({ records }) => records.size === 0)
+  } finally { for (const watch of watches) watch.socket.destroy(); await native.dispose() }
+}
+
+// Screenshots are attachments. They do not count as text of the conversation,
+// and there can be many of them.
+async function pictures_contract() {
+  const picture = (number, size) => { const value = Buffer.alloc(size); value.writeUInt32BE(number); return `data:image/png;base64,${value.toString("base64")}` }
+  const message = (number, parts) => ({ info: { id: `msg_${1000 + number}`, role: "assistant", sessionID: "ses_primary",
+    time: { created: number, completed: number } }, parts: parts.map((part, index) => ({ id: `part_${number}_${index}`,
+    sessionID: "ses_primary", messageID: `msg_${1000 + number}`, ...part })) })
+  const screenshot = (number, size) => message(number, [{ type: "tool", tool: "screenshot", callID: `call_${number}`,
+    state: { status: "completed", input: {}, output: "Taken", attachments: [
+      { type: "file", mime: "image/png", filename: "screen.png", url: picture(number, size) }] } }])
+  const rows = Array.from({ length: 12 }, (_, number) => screenshot(number, 1024 * 1024))
+  const client = { session: {
+    messages: async () => ({ data: structuredClone(rows) }),
+    get: async ({ path }) => ({ data: { id: path.id } }),
+    status: async () => ({ data: {} }),
+    promptAsync: async () => ({}),
+  } }
+  const registration = join(root, "pictures.json"), native = await create_session_wake(client, registration)
+  const binding = JSON.parse(await readFile(registration, "utf8"))
+  let watch
+  try {
+    native.event({ type: "session.created", properties: { info: { id: "ses_primary" } } })
+    watch = await open(binding, "chat-open", { stream_id: id(1), conversation_id: "ses_primary" })
+    assert.equal((await watch.next()).result.conversation_id, "ses_primary", "12 MiB of pictures are no 12 MiB of text")
+    const view = projection(watch)
+    const pictures = () => [...view.records.values()].filter(({ kind }) => kind === "image")
+    await view.until(() => pictures().length === 12)
+    assert(pictures().every(({ resource }) => resource.byte_length === 1024 * 1024))
+    const results = [...view.records.values()].filter(({ kind }) => kind === "tool_result")
+    assert(results.every(({ data, data_resource }) => !data_resource && data.attachments[0].filename === "screen.png"),
+      "a picture is not held a second time in the result that it belongs to")
+
+    const many = message(12, Array.from({ length: 300 }, (_, number) =>
+      ({ type: "file", mime: "image/png", filename: "photo.png", url: picture(100 + number, 1024) })))
+    native.event({ type: "message.updated", properties: { info: many.info } })
+    for (const part of many.parts) native.event({ type: "message.part.updated", properties: { part } })
+    while (pictures().length < 312) {
+      const event = await watch.next()
+      assert.equal(event.unavailable, undefined, "the number of pictures ended the view")
+      for (const change of event.changes) view.records.set(change.record.id, change.record)
+    }
   } finally { watch?.socket.destroy(); await native.dispose() }
 }
 
@@ -180,21 +308,34 @@ const providers = [
   { id: "local", options: {}, models: { scripted: {}, careful: { variants: { high: {} } } } },
 ]
 
-async function confined_program(config, { recent = [], variants = {}, offered = providers } = {}) {
-  const created = [], prompts = [], answers = { status: undefined }
-  const client = { session: {
+const session_file = join(root, "session")
+const directory    = join(root, "work")
+
+async function confined_program(config, { recent = [], variants = {}, offered = providers, continues = false, stored = true,
+    stored_in = directory, moves = true, messages = [] } = {}) {
+  const created = [], prompts = [], aborts = [], answers = { status: undefined, messages }
+  const client = { _client: { post: async ({ url, body }) => {
+    assert.deepEqual([url, body.sessionID], ["/experimental/control-plane/move-session", "ses_confined"])
+    if (moves) stored_in = body.destination.directory
+    return {}
+  } }, session: {
     create: async ({ body }) => { created.push(body); return { data: { id: "ses_confined", title: body.title } } },
-    messages: async () => ({ data: [] }),
-    get: async ({ path }) => ({ data: { id: path.id } }),
+    messages: async ({ query }) => ({ data: structuredClone(answers.messages.slice(-query.limit)) }),
+    get: async ({ path }) => {
+      if (!stored) throw { name: "NotFoundError", data: { message: "Session not found" } }
+      return { data: { id: path.id, directory: stored_in } }
+    },
     status: async () => { await answers.status; return { data: {} } },
     promptAsync: async request => { prompts.push(request); return {} },
+    abort: async ({ path }) => { aborts.push(path.id); await answers.abort; return { data: true } },
   }, config: {
     get: async () => ({ data: { agent: { assistant: {} }, ...config } }),
     providers: async () => ({ data: { providers: offered, default: { opencode: "free", local: "scripted" } } }),
   } }
   const registration = join(root, "confined.json")
-  const native = await create_session_wake(client, registration, { agent: "assistant", recent, variants })
-  return { native, created, prompts, answers, binding: JSON.parse(await readFile(registration, "utf8")) }
+  const native = await create_session_wake(client, registration,
+    { agent: "assistant", recent, variants, file: session_file, continues }, directory)
+  return { native, created, prompts, aborts, answers, binding: JSON.parse(await readFile(registration, "utf8")) }
 }
 
 // The oracle is what OpenCode 1.18.33 takes in its terminal, in
@@ -337,7 +478,162 @@ async function confined_contract() {
     await view.until(({ state }) => !state.input_available && state.input_reason === "native_turn_busy")
     session_error("Agent not found.")
     await notice("Agent not found.")
+
+    // OpenCode does not store why a message has no answer.
+    watch.socket.destroy()
+    answers.messages = [{ info: { id: "msg_2", role: "user", sessionID: "ses_confined", time: { created: 2 } }, parts: [] }]
+    watch = await open(binding, "chat-open", { stream_id: id(2), conversation_id: "ses_confined" })
+    await watch.next()
+    const again = projection(watch)
+    await again.until(({ records }) => [...records.values()].some(({ text }) => text === "Model not found: local/small."))
   } finally { watch?.socket.destroy(); await native.dispose() }
+}
+
+// The oracle for the events is OpenCode 1.18.33, packages/opencode/src/session/processor.ts.
+async function interrupted_contract() {
+  const { native, prompts, aborts, answers, binding } = await confined_program({ model: "local/scripted" })
+  const sessionID = "ses_confined"
+  let watch, operation = 1, arrives
+  try {
+    await send(binding, "chat-list", { limit: 32, cursor: "" })
+    native.event({ type: "session.created", properties: { info: { id: sessionID } } })
+    watch = await open(binding, "chat-open", { stream_id: id(1), conversation_id: sessionID })
+    await watch.next()
+    const view = projection(watch)
+    const native_event = (type, properties) => native.event({ type, properties: { sessionID, ...properties } })
+    const status = type => native_event("session.status", { status: { type } })
+    const message = (number, role, rest = {}) => native_event("message.updated", { info: {
+      id: `msg_${number}`, role, sessionID, time: { created: number }, ...rest } })
+    const part = (number, name, value) => native_event("message.part.updated", { part: {
+      id: `part_${name}`, messageID: `msg_${number}`, sessionID, ...value } })
+    const tool = (name, state) => part(2, name, { type: "tool", tool: "host_order", callID: `call_${name}`, state: { input: {}, ...state } })
+    const interrupt = async () => (await send(binding, "chat-interrupt", { stream_id: id(1), operation_id: id(++operation) })).result
+    const submit = async text => (await send(binding, "chat-submit",
+      { stream_id: id(1), operation_id: id(++operation), inputs: [{ kind: "text", text }] })).result.disposition
+    const state_of = (kind, call = "") => [...view.records.values()].find(value =>
+      value.message_id === "msg_2" && value.kind === kind && value.tool_call_id === call)?.state
+
+    assert.deepEqual(await interrupt(), { disposition: "unavailable", reason: "native_turn_idle" })
+
+    // Oracle: packages/opencode/src/effect/instance-state.ts of 1.18.33. What
+    // it was loading when the answer was ended is never there afterwards.
+    const asks_model = (agent = "host") => native.before_model({ sessionID, agent })
+    assert.equal(await submit("Good morning"), "accepted")
+    status("busy")
+    assert.equal((await interrupt()).disposition, "accepted")
+    asks_model("title")
+    assert.deepEqual(aborts, [], "OpenCode answers nothing after this")
+    asks_model()
+    assert.deepEqual(aborts, [sessionID])
+    status("idle")
+    await view.until(({ state }) => state.input_available)
+    prompts.length = aborts.length = 0
+
+    assert.equal(await submit("Order two filters"), "accepted")
+    message(1, "user")
+    status("busy")
+    asks_model()
+    message(2, "assistant", { parentID: "msg_1" })
+    native.before_tool({ sessionID, callID: "call_first" })
+    tool("first", { status: "running" })
+    assert.equal((await interrupt()).disposition, "accepted")
+    assert.equal((await interrupt()).disposition, "accepted")
+    assert.throws(() => native.before_tool({ sessionID, callID: "call_second" }), /Nothing was done/)
+    tool("second", { status: "error", error: "The answer was ended before this call. Nothing was done." })
+    assert.deepEqual(aborts, [], "OpenCode does not learn what a tool of the host has done")
+    tool("first", { status: "completed", output: "Ordered" })
+    assert.deepEqual(aborts, [sessionID])
+    part(2, "text", { type: "text", text: "I have", time: { start: 2 } })
+    const error = { name: "MessageAbortedError", data: { message: "Aborted" } }
+    native_event("session.error", { error })
+    status("idle")
+    await view.until(() => view.records.size >= 5)
+    assert.equal(view.state.input_reason, "native_turn_busy", "the next message can go before the end of the answer is known")
+    part(2, "text", { type: "text", text: "I have", time: { start: 2, end: 3 } })
+    message(2, "assistant", { parentID: "msg_1", time: { created: 2, completed: 3 }, error })
+    await view.until(({ state }) => state.input_available)
+    assert.deepEqual(
+      [state_of("tool_call", "call_first"), state_of("tool_result", "call_first"),
+        state_of("tool_call", "call_second"), state_of("markdown")],
+      ["completed", "completed", "cancelled", "cancelled"])
+    assert([...view.records.values()].every(({ state }) => state !== "failed"), "an answer that a person has ended has failed")
+
+    // OpenCode has the message, but has not begun to answer it.
+    assert.equal(await submit("Order one more"), "accepted")
+    assert.equal((await interrupt()).disposition, "accepted")
+    assert.equal(aborts.length, 1, "OpenCode would lose the request")
+    message(3, "user")
+    status("busy")
+    assert.equal(aborts.length, 1)
+    asks_model()
+    assert.equal(aborts.length, 2)
+    status("idle")
+    await view.until(({ state }) => state.input_available)
+
+    // The answer is complete before the request to end it has reached OpenCode.
+    answers.abort = new Promise(resolve => { arrives = resolve })
+    assert.equal(await submit("And the rest"), "accepted")
+    message(4, "user")
+    status("busy")
+    asks_model()
+    assert.equal((await interrupt()).disposition, "accepted")
+    message(5, "assistant", { parentID: "msg_4", time: { created: 5, completed: 6 } })
+    status("idle")
+    assert.equal(await submit("Thank you"), "rejected", "OpenCode would end the answer to the next message")
+    arrives()
+    await view.until(({ state }) => state.input_available)
+
+    // The next answer is not ended by that.
+    assert.equal(await submit("Thank you"), "accepted")
+    status("busy")
+    native.before_tool({ sessionID, callID: "call_third" })
+    assert.deepEqual([aborts.length, prompts.length], [3, 4])
+  } finally { watch?.socket.destroy(); await native.dispose() }
+}
+
+// The host goes on with the conversation of confined_contract.
+async function continued_contract() {
+  const config = { model: "local/scripted" }
+  const { native, created, binding } = await confined_program(config, { continues: true, stored_in: join(root, "before"),
+    messages: [{ info: { id: "msg_0", role: "user", sessionID: "ses_confined", time: { created: 0 } },
+      parts: [{ id: "part_0", type: "text", text: "Said earlier" }] }] })
+  let watch
+  try {
+    const { result } = await send(binding, "chat-list", { limit: 32, cursor: "" })
+    assert.deepEqual([result.candidates[0].id, created.length], ["ses_confined", 0])
+    watch = await open(binding, "chat-open", { stream_id: id(1), conversation_id: "ses_confined" })
+    await watch.next()
+    const view = projection(watch)
+    await view.until(({ state }) => state.history_complete)
+    assert.deepEqual([view.records.size, view.state.history_coverage], [0, "complete"])
+
+    // Oracle: packages/opencode/src/session/compaction.ts of 1.18.33. The
+    // message that did not fit comes a second time behind the summary.
+    const say = (number, role, parts, extra = {}) => {
+      const messageID = "msg_" + number, sessionID = "ses_confined"
+      native.event({ type: "message.updated", properties: { info: { id: messageID, role, sessionID, time: { created: number }, ...extra } } })
+      parts.forEach((part, index) => native.event({ type: "message.part.updated",
+        properties: { part: { id: `part_${number}_${index}`, messageID, sessionID, ...part } } }))
+    }
+    const text = value => [{ type: "text", text: value }]
+    say(1, "user", text("A long message"))
+    say(2, "user", [{ type: "compaction", auto: true, overflow: true }])
+    say(3, "assistant", text("A summary"), { summary: true })
+    say(4, "user", text("A long message"))
+    say(5, "assistant", text("The answer"))
+    say(6, "user", text("Thanks"))
+    await view.until(({ records }) => [...records.values()].some(record => record.text === "Thanks"))
+    assert.deepEqual([...view.records.values()].map(record => record.text), ["A long message", "The answer", "Thanks"])
+  } finally { watch?.socket.destroy(); await native.dispose() }
+
+  // OpenCode does not have the session, or leaves it in a directory that is no longer there.
+  for (const state of [{ stored: false }, { stored_in: join(root, "before"), moves: false }]) {
+    const gone = await confined_program(config, { continues: true, ...state })
+    try {
+      const { result } = await send(gone.binding, "chat-list", { limit: 32, cursor: "" })
+      assert.deepEqual([result.available, result.reason], [false, "conversation_unavailable"])
+    } finally { await gone.native.dispose() }
+  }
 }
 
 async function tui_contract() {
@@ -471,5 +767,5 @@ async function tui_contract() {
   }
 }
 
-try { await legacy_contract(); await confined_model(); await confined_contract(); await tui_contract(); console.log("OpenCode native protocol fixtures passed (deterministic clients; no stock model turn).") }
+try { await legacy_contract(); await long_running_contract(); await pictures_contract(); await confined_model(); await confined_contract(); await interrupted_contract(); await continued_contract(); await tui_contract(); console.log("OpenCode native protocol fixtures passed (deterministic clients; no stock model turn).") }
 finally { await rm(root, { recursive: true, force: true }) }

@@ -37,9 +37,13 @@ std::optional<std::string> confinement_refusal(
 // configuration.
 void confine_environment(addon::Launch_patch& patch, const addon::Prepare_request& request);
 
-// Creates the directories that the program needs before it runs at all.
+// Creates the directories that must exist before the program runs at all.
 // Throws std::filesystem::filesystem_error.
 void prepare_directories(const addon::Prepare_request& request);
+
+// The configuration names the file, since it travels in an environment variable
+// itself, which Windows bounds. Throws std::runtime_error.
+void write_instruction(const addon::Prepare_request& request);
 
 // Makes OpenCode take the package for its plug-ins for installed.
 // Throws std::filesystem::filesystem_error or std::runtime_error.
@@ -56,9 +60,9 @@ std::string confined_tool_name(const addon::Confined_tool_server& server, const 
 // tools, and the person's model providers.
 addon::Json_value confined_config(const addon::Prepare_request& request, const Persons_choice& person);
 
-// The one conversation of a confined program, which the managed plugin creates.
-// OpenCode itself creates a session only with a message typed into its terminal,
-// which also chooses the model for it.
-addon::Json_value confined_conversation(const Persons_choice& person);
+// The one conversation of a confined program, which the managed plugin creates,
+// or goes on with. OpenCode itself creates a session only with a message typed
+// into its terminal, which also chooses the model for it.
+addon::Json_value confined_conversation(const addon::Prepare_request& request, const Persons_choice& person);
 
 } // namespace opencode

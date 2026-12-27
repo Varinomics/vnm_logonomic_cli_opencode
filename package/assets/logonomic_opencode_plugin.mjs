@@ -498,9 +498,9 @@ const createChangesInvocation = (
   }
 }
 
-export const Logonomic = async ({ client }, options = {}) => {
+export const Logonomic = async ({ client, directory }, options = {}) => {
   const session_wake = process.env.OPENCODE_LOGONOMIC_EVENT_RELAY_ENABLED === "1"
-    ? await create_session_wake(client, (options.session_wake ?? options.session_chat)?.registration_file, options.conversation)
+    ? await create_session_wake(client, (options.session_wake ?? options.session_chat)?.registration_file, options.conversation, directory)
     : undefined
   const managedDeliveryTimeoutMilliseconds =
     "47000"
@@ -1799,6 +1799,9 @@ export const Logonomic = async ({ client }, options = {}) => {
       // The editor lifecycle must not depend on Logonomic availability.
     }
   }
+  hooks["chat.params"] = async (input) => session_wake?.before_model(input)
+  // OpenCode does not run a tool whose hook throws.
+  hooks["tool.execute.before"] = async (input) => session_wake?.before_tool(input)
   hooks["experimental.text.complete"] = async (input, output) => {
     const session_id = metadata(input?.sessionID)
     const message_id = metadata(input?.messageID)
