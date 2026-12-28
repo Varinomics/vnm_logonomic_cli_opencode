@@ -257,13 +257,14 @@ export function create_legacy_chat(client, native) {
   const ending_turn = (id) => ending.has(id) || interrupted.has(id)
   function submission_refusal(view, generation, on_change) {
     const id = view.session_id
+    // A turn can ask for permission or finish during the wait. Report its
+    // start so the host can decide whether to send the message again.
+    const crossed = native.turn_generation(id) > generation
     if (view.closed || !root(id) || !native.context(id) ||
-        [...pending.values()].some((item) => item.sessionID === id)) return on_change("native_state_changed")
-    // Another view's turn can already be over. Its start distinguishes it
-    // from a permission change or an idle notification alone.
+        (!crossed && [...pending.values()].some((item) => item.sessionID === id))) return on_change("native_state_changed")
     const changed = native.generation(id) !== generation
     const turn = busy.get(id)
-    if (turn === "asked" || ending_turn(id) || (changed && turn) || native.turn_generation(id) > generation)
+    if (crossed || turn === "asked" || ending_turn(id) || (changed && turn))
       return rejected("native_turn_busy")
     if (changed) return on_change("native_state_changed")
   }

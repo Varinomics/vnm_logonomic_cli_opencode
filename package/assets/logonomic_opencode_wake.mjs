@@ -246,19 +246,13 @@ export async function create_session_wake(client, registration_file, conversatio
       if (event.type === "session.status") {
         record.status = properties.status?.type ?? "unknown"
         ++record.generation
-        // A whole turn can pass while a view reads an attachment. Idle must
-        // leave its start visible, but a failed answer is no reason to retry.
+        // The start remains visible to a waiting submission however the turn ends.
         if (record.status === "busy") record.turn_generation = record.generation
       }
       if (event.type === "session.idle") { record.status = "idle"; ++record.generation }
-      if (event.type === "session.error") {
-        record.completed = false
-        record.turn_generation = 0
-        ++record.generation
-      }
+      if (event.type === "session.error") { record.completed = false; ++record.generation }
       if (event.type === "message.updated" && properties.info?.role === "assistant" &&
           properties.info.parentID === record.turn_id) {
-        if (properties.info.error) record.turn_generation = 0
         record.completed = properties.info.finish === "stop" &&
           Number.isFinite(properties.info.time?.completed) && !properties.info.error
       }

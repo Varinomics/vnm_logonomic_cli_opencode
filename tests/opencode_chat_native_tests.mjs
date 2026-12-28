@@ -691,7 +691,10 @@ async function concurrent_views_contract() {
       views.push(view)
     }
 
-    const refusals = {}
+    const wrong_refusals = {}
+    const check_busy = (phase, { disposition, reason }) => {
+      if (disposition !== "rejected" || reason !== "native_turn_busy") wrong_refusals[phase] = [disposition, reason]
+    }
     for (const phase of ["interrupt", "pending", "message", "status", "both", "lookup"]) {
       const interrupt = phase === "interrupt"
       const reported = ["status", "both", "lookup"].includes(phase)
@@ -709,7 +712,7 @@ async function concurrent_views_contract() {
         if (reported) status("busy")
       }, phase === "lookup")
       assert.equal(prompts.length, 1, "the first view sent a stale prompt while the other view owned the turn")
-      refusals[phase] = [result.disposition, result.reason]
+      check_busy(phase, result)
       for (const view of views) await view.until(({ state }) => state.input_reason === "native_turn_busy")
       if (!reported) status("busy")
       native.before_model({ sessionID, agent: "host" })
@@ -719,15 +722,18 @@ async function concurrent_views_contract() {
       prompts.length = aborts.length = 0
     }
 
-    // A whole answer can fit inside either wait. If OpenCode goes idle
-    // before reporting a failure, the host still has to wait for that report.
+    // A whole answer can fit inside either wait. The host needs to know
+    // that a turn started even when it also learns that the answer failed.
     for (const wait of ["lookup", "read"]) {
       const lookup = wait === "lookup"
       const invalid = { disposition: lookup ? "rejected" : "unavailable", reason: "native_state_changed" }
-      for (const outcome of ["status", "completed", "ending", "finishing", "failed"]) {
+      for (const outcome of ["status", "completed", "ending", "finishing", "failed", "late_error",
+        "message_error", "aborted", "permission"]) {
         const turn = `msg_${id(operation)}`, answer = turn + "_answer"
         const report = defer()
-        const error = { name: "UnknownError", data: { message: "The answer failed." } }
+        const aborted = outcome === "aborted"
+        const error = aborted ? { name: "MessageAbortedError", data: { message: "Aborted" } }
+          : { name: "UnknownError", data: { message: "The answer failed." } }
         const failure = () => native.event({ type: "session.error", properties: { sessionID, error } })
         const message = extra => native.event({ type: "message.updated", properties: { info: {
           id: answer, sessionID, parentID: turn, role: "assistant", time: { created: 1 }, ...extra } } })
@@ -739,18 +745,34 @@ async function concurrent_views_contract() {
           status("busy")
           native.before_model({ sessionID, agent: "host" })
           message()
+          if (outcome === "permission") {
+            native.event({ type: "permission.asked", properties: { sessionID, id: "perm_turn", title: "Check" } })
+            return
+          }
+          if (aborted) {
+            native.event({ type: "message.part.updated", properties: { part: {
+              id: answer + "_text", messageID: answer, sessionID, type: "text", text: "Checking" } } })
+            assert.equal((await send(binding, "chat-interrupt",
+              { stream_id: id(2), operation_id: id(++operation) })).result.disposition, "accepted")
+            assert.deepEqual(aborts, [sessionID])
+          }
+          if (outcome === "late_error") { status("idle"); failure(); return }
           if (outcome === "completed") finish({ finish: "stop" })
           else if (outcome === "ending") answers.status = report.promise
           else {
-            failure()
-            if (outcome === "failed") finish({ error })
+            if (outcome !== "message_error") failure()
+            if (outcome !== "finishing") finish({ error })
           }
           status("idle")
         }, lookup)
         assert.equal(prompts.length, 1)
         for (const view of views) await view.until(({ state }) => state.input_reason === "native_turn_busy")
-        if (outcome === "failed") assert.deepEqual(result, invalid)
-        else refusals[wait + "_" + outcome] = [result.disposition, result.reason]
+        check_busy(wait + "_" + outcome, result)
+        if (outcome === "permission") {
+          native.event({ type: "permission.replied", properties: { sessionID, requestID: "perm_turn" } })
+          finish({ finish: "stop" })
+          status("idle")
+        }
         if (outcome === "ending") {
           failure()
           report.resolve()
@@ -759,13 +781,19 @@ async function concurrent_views_contract() {
         if (outcome === "finishing") finish({ error })
         for (const view of views) {
           await view.until(({ state }) => state.input_available)
-          if (outcome !== "completed" && outcome !== "status")
-            assert([...view.records.values()].some(record => record.message_id === answer && record.state === "failed"))
+          if (!["completed", "status", "permission"].includes(outcome)) {
+            const state = aborted ? "cancelled" : "failed"
+            assert([...view.records.values()].some(record => record.message_id === answer && record.state === state))
+          }
         }
-        prompts.length = 0
+        prompts.length = aborts.length = 0
       }
 
-      // A change of permission or an idle notification alone is no new turn.
+      // These events can also occur without a new turn.
+      assert.deepEqual(await delayed_picture(1, () => {
+        native.event({ type: "session.error", properties: { sessionID,
+          error: { name: "UnknownError", data: { message: "The model was unavailable." } } } })
+      }, lookup), invalid)
       assert.deepEqual(await delayed_picture(1, () => {
         native.event({ type: "permission.asked", properties: { sessionID, id: "perm_open", title: "Check" } })
       }, lookup), invalid)
@@ -802,11 +830,7 @@ async function concurrent_views_contract() {
     })
     assert.deepEqual(changed, { disposition: "unavailable", reason: "native_state_changed" })
     assert.equal(prompts.length, 1)
-    const busy = ["rejected", "native_turn_busy"]
-    assert.deepEqual(refusals, { interrupt: busy, pending: busy, message: busy, status: busy, both: busy, lookup: busy,
-      lookup_status: busy, lookup_completed: busy, lookup_ending: busy, lookup_finishing: busy,
-      read_status: busy, read_completed: busy, read_ending: busy, read_finishing: busy },
-      "the host needs native_turn_busy to retry a submission that crossed the start of a turn")
+    assert.deepEqual(wrong_refusals, {}, "the host needs native_turn_busy for every submission that crossed a turn start")
   } finally { for (const watch of watches) watch.socket.destroy(); await native.dispose() }
 }
 
