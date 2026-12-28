@@ -1,10 +1,11 @@
 import assert from "node:assert/strict"
 import { once } from "node:events"
-import { mkdtemp, readFile, rm, truncate, writeFile } from "node:fs/promises"
+import { mkdtemp, open as open_file, readFile, rm, truncate, writeFile } from "node:fs/promises"
 import { connect } from "node:net"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { createInterface } from "node:readline"
+import { mock } from "node:test"
 import { pathToFileURL } from "node:url"
 
 const { create_wake_bridge } = await import(pathToFileURL(resolve(process.argv[2] ?? "package/assets/logonomic_opencode_bridge.mjs")))
@@ -637,6 +638,69 @@ async function confined_contract() {
   } finally { watch?.socket.destroy(); await native.dispose() }
 }
 
+// session-chat@2 requires native_turn_busy when a submission crosses the
+// beginning of a turn so that the host can keep the message for later.
+async function concurrent_views_contract() {
+  const sessionID = "ses_confined"
+  const path = join(root, "delayed.png")
+  const file = await open_file(path, "w")
+  const handles = Object.getPrototypeOf(file)
+  try { await file.writeFile(Buffer.from([1, 2, 3])) } finally { await file.close() }
+  const { native, prompts, aborts, binding } = await confined_program({ model: "local/scripted" })
+  const watches = [], views = []
+  let operation = 0
+  const submit = (stream, input) => send(binding, "chat-submit",
+    { stream_id: id(stream), operation_id: id(++operation), inputs: [input] })
+  const picture = { kind: "image", path, mime_type: "image/png" }
+  const status = type => native.event({ type: "session.status", properties: { sessionID, status: { type } } })
+  try {
+    await send(binding, "chat-list", { limit: 32, cursor: "" })
+    native.event({ type: "session.created", properties: { info: { id: sessionID } } })
+    for (const stream of [1, 2]) {
+      const watch = await open(binding, "chat-open", { stream_id: id(stream), conversation_id: sessionID })
+      watches.push(watch)
+      assert.equal((await watch.next()).result.conversation_id, sessionID)
+      const view = projection(watch)
+      await view.until(({ state }) => state.input_available)
+      views.push(view)
+    }
+
+    for (const interrupt of [true, false]) {
+      // Hold only the attachment read. OpenCode has yet to report a native
+      // event when the other view gets its receipt and can end the answer.
+      const reading = defer(), release = defer()
+      const read_file = handles.readFile
+      const held = mock.method(handles, "readFile", async function (...args) {
+        reading.resolve()
+        await release.promise
+        return read_file.apply(this, args)
+      })
+      const delayed = submit(1, picture)
+      try {
+        await bounded(reading.promise, "the first view did not reach the attachment read")
+        assert.equal((await submit(2, { kind: "text", text: "Check the order" })).result.disposition, "accepted")
+        if (interrupt) assert.equal((await send(binding, "chat-interrupt",
+          { stream_id: id(2), operation_id: id(++operation) })).result.disposition, "accepted")
+        assert.equal(prompts.length, 1)
+        assert.equal(prompts[0].body.parts[0].text, "Check the order")
+        assert.deepEqual(aborts, [])
+      } finally { held.mock.restore(); release.resolve() }
+      const { result } = await delayed
+      assert.deepEqual([result.disposition, result.reason, prompts.length], ["rejected", "native_turn_busy", 1],
+        "the first view sent a stale prompt while the other view owned the turn")
+      for (const view of views) await view.until(({ state }) => state.input_reason === "native_turn_busy")
+      status("busy")
+      native.before_model({ sessionID, agent: "host" })
+      assert.deepEqual(aborts, interrupt ? [sessionID] : [])
+      status("idle")
+      for (const view of views) await view.until(({ state }) => state.input_available)
+      prompts.length = aborts.length = 0
+    }
+    assert.equal((await submit(1, picture)).result.disposition, "accepted")
+    assert.deepEqual(prompts.map(prompt => prompt.body.parts[0].url), ["data:image/png;base64,AQID"])
+  } finally { for (const watch of watches) watch.socket.destroy(); await native.dispose() }
+}
+
 // The oracle for the events is OpenCode 1.18.33, packages/opencode/src/session/processor.ts.
 async function interrupted_contract() {
   const { native, prompts, aborts, answers, binding } = await confined_program({ model: "local/scripted" })
@@ -955,7 +1019,7 @@ async function tui_contract() {
 try {
   for (const check of [opening_frame_contract, legacy_contract, long_running_contract, pictures_contract,
     retained_window_contract, attachment_contract, confined_model, confined_contract, interrupted_contract,
-    continued_contract, tui_contract]) {
+    continued_contract, concurrent_views_contract, tui_contract]) {
     try { await check() }
     catch (error) { console.error(check.name, error); process.exitCode = 1 }
   }

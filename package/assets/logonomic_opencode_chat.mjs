@@ -254,6 +254,7 @@ export function create_legacy_chat(client, native) {
   const calls = new Map()
 
   const root = (id) => native.sessions().includes(id)
+  const locally_busy = (id) => busy.get(id) === "asked" || interrupted.has(id)
   // Nobody can sign in to a confined program or give it another key.
   const needs_sign_in = (view) => native.confined &&
     [...view.messages.values()].some(({ info }) => info?.error && key_refused(info.error))
@@ -553,14 +554,16 @@ export function create_legacy_chat(client, native) {
         if (view.closed || native.generation(view.session_id) !== generation || session.error || session.data?.id !== view.session_id || session.data.parentID || status.error ||
             [...pending.values()].some((item) => item.sessionID === view.session_id)) return view.response(rejected("native_state_changed"))
         // OpenCode ends a turn shortly after its last answer is complete.
-        if ((status.data?.[view.session_id]?.type ?? "idle") !== "idle" || busy.get(view.session_id) === "asked" ||
-            interrupted.has(view.session_id))
+        if ((status.data?.[view.session_id]?.type ?? "idle") !== "idle" || locally_busy(view.session_id))
           return view.response(rejected("native_turn_busy"))
         let parts
         try { parts = await native_inputs(request.inputs, signal) }
         catch (error) { return view.response(rejected(error?.message?.startsWith("native_input_") ? error.message : "native_input_unavailable")) }
         if (view.closed || native.generation(view.session_id) !== generation || !root(view.session_id))
           return view.response(unavailable("native_state_changed"))
+        // Another view can submit or interrupt while a file is read, before
+        // OpenCode reports an event that changes the generation.
+        if (locally_busy(view.session_id)) return view.response(rejected("native_turn_busy"))
         if (request.note) parts.unshift({ type: "text", text: request.note, synthetic: true })
         mark()
         // OpenCode confirms a message before it reports the turn.
