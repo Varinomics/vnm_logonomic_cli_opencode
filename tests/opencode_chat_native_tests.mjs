@@ -376,7 +376,11 @@ async function confined_program(config, { recent = [], variants = {}, offered = 
       if (!stored) throw { name: "NotFoundError", data: { message: "Session not found" } }
       return { data: { id: path.id, directory: stored_in } }
     },
-    status: async () => { await answers.status; return { data: answers.busy ? { ses_confined: { type: "busy" } } : {} } },
+    status: async () => {
+      answers.checking?.resolve()
+      await answers.status
+      return { data: answers.busy ? { ses_confined: { type: "busy" } } : {} }
+    },
     promptAsync: async request => { prompts.push(request); return {} },
     abort: async ({ path }) => { aborts.push(path.id); await answers.abort; return { data: true } },
   }, config: {
@@ -646,13 +650,35 @@ async function concurrent_views_contract() {
   const file = await open_file(path, "w")
   const handles = Object.getPrototypeOf(file)
   try { await file.writeFile(Buffer.from([1, 2, 3])) } finally { await file.close() }
-  const { native, prompts, aborts, binding } = await confined_program({ model: "local/scripted" })
+  const { native, prompts, aborts, answers, binding } = await confined_program({ model: "local/scripted" })
   const watches = [], views = []
   let operation = 0
   const submit = (stream, input) => send(binding, "chat-submit",
     { stream_id: id(stream), operation_id: id(++operation), inputs: [input] })
   const picture = { kind: "image", path, mime_type: "image/png" }
   const status = type => native.event({ type: "session.status", properties: { sessionID, status: { type } } })
+  const delayed_picture = async (stream, during, lookup = false) => {
+    const entered = defer(), release = defer()
+    let held
+    if (lookup) {
+      answers.checking = entered
+      answers.status = release.promise
+    } else {
+      const read_file = handles.readFile
+      held = mock.method(handles, "readFile", async function (...args) {
+        entered.resolve()
+        await release.promise
+        return read_file.apply(this, args)
+      })
+    }
+    const delayed = submit(stream, picture)
+    try {
+      await bounded(entered.promise, "the view did not reach the pending submission")
+      answers.checking = answers.status = undefined
+      await during()
+    } finally { held?.mock.restore(); release.resolve() }
+    return (await delayed).result
+  }
   try {
     await send(binding, "chat-list", { limit: 32, cursor: "" })
     native.event({ type: "session.created", properties: { info: { id: sessionID } } })
@@ -665,31 +691,27 @@ async function concurrent_views_contract() {
       views.push(view)
     }
 
-    for (const interrupt of [true, false]) {
-      // Hold only the attachment read. OpenCode has yet to report a native
-      // event when the other view gets its receipt and can end the answer.
-      const reading = defer(), release = defer()
-      const read_file = handles.readFile
-      const held = mock.method(handles, "readFile", async function (...args) {
-        reading.resolve()
-        await release.promise
-        return read_file.apply(this, args)
-      })
-      const delayed = submit(1, picture)
-      try {
-        await bounded(reading.promise, "the first view did not reach the attachment read")
+    const refusals = {}
+    for (const phase of ["interrupt", "pending", "message", "status", "both", "lookup"]) {
+      const interrupt = phase === "interrupt"
+      const reported = ["status", "both", "lookup"].includes(phase)
+      const result = await delayed_picture(1, async () => {
         assert.equal((await submit(2, { kind: "text", text: "Check the order" })).result.disposition, "accepted")
         if (interrupt) assert.equal((await send(binding, "chat-interrupt",
           { stream_id: id(2), operation_id: id(++operation) })).result.disposition, "accepted")
         assert.equal(prompts.length, 1)
         assert.equal(prompts[0].body.parts[0].text, "Check the order")
         assert.deepEqual(aborts, [])
-      } finally { held.mock.restore(); release.resolve() }
-      const { result } = await delayed
-      assert.deepEqual([result.disposition, result.reason, prompts.length], ["rejected", "native_turn_busy", 1],
-        "the first view sent a stale prompt while the other view owned the turn")
+        // OpenCode can report the message and then the turn before the
+        // first view has finished checking its target or reading the file.
+        if (phase === "message" || phase === "both")
+          native.chat_message({ sessionID }, { message: { id: `msg_${operation}`, ...prompts[0].body } })
+        if (reported) status("busy")
+      }, phase === "lookup")
+      assert.equal(prompts.length, 1, "the first view sent a stale prompt while the other view owned the turn")
+      refusals[phase] = [result.disposition, result.reason]
       for (const view of views) await view.until(({ state }) => state.input_reason === "native_turn_busy")
-      status("busy")
+      if (!reported) status("busy")
       native.before_model({ sessionID, agent: "host" })
       assert.deepEqual(aborts, interrupt ? [sessionID] : [])
       status("idle")
@@ -698,6 +720,31 @@ async function concurrent_views_contract() {
     }
     assert.equal((await submit(1, picture)).result.disposition, "accepted")
     assert.deepEqual(prompts.map(prompt => prompt.body.parts[0].url), ["data:image/png;base64,AQID"])
+    status("idle")
+
+    // Busy alone cannot promise a retry if the context, view or root went away.
+    const lost_context = await delayed_picture(1, () => {
+      native.chat_message({ sessionID }, { message: { id: "msg_unknown" } })
+      status("busy")
+    })
+    assert.deepEqual(lost_context, { disposition: "unavailable", reason: "native_state_changed" })
+    native.chat_message({ sessionID }, { message: { id: "msg_known", ...prompts[0].body } })
+    status("idle")
+    const closed = await delayed_picture(1, async () => {
+      status("busy")
+      await watches[0].close()
+    })
+    assert.deepEqual(closed, { disposition: "unavailable", reason: "native_state_changed" })
+    status("idle")
+    const changed = await delayed_picture(2, () => {
+      status("busy")
+      native.event({ type: "session.updated", properties: { info: { id: sessionID, parentID: "ses_parent" } } })
+    })
+    assert.deepEqual(changed, { disposition: "unavailable", reason: "native_state_changed" })
+    assert.equal(prompts.length, 1)
+    const busy = ["rejected", "native_turn_busy"]
+    assert.deepEqual(refusals, { interrupt: busy, pending: busy, message: busy, status: busy, both: busy, lookup: busy },
+      "the host needs native_turn_busy to retry a submission that crossed the start of a turn")
   } finally { for (const watch of watches) watch.socket.destroy(); await native.dispose() }
 }
 

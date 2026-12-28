@@ -254,7 +254,17 @@ export function create_legacy_chat(client, native) {
   const calls = new Map()
 
   const root = (id) => native.sessions().includes(id)
-  const locally_busy = (id) => busy.get(id) === "asked" || interrupted.has(id)
+  function submission_refusal(view, generation, on_change) {
+    const id = view.session_id
+    if (view.closed || !root(id) || !native.context(id) ||
+        [...pending.values()].some((item) => item.sessionID === id)) return on_change("native_state_changed")
+    // Another view can start a turn during either wait. Once OpenCode reports
+    // it, the generation changes but the host can still retry after idle.
+    const changed = native.generation(id) !== generation
+    const turn = busy.get(id)
+    if (turn === "asked" || interrupted.has(id) || (changed && turn)) return rejected("native_turn_busy")
+    if (changed) return on_change("native_state_changed")
+  }
   // Nobody can sign in to a confined program or give it another key.
   const needs_sign_in = (view) => native.confined &&
     [...view.messages.values()].some(({ info }) => info?.error && key_refused(info.error))
@@ -551,19 +561,17 @@ export function create_legacy_chat(client, native) {
           client.session.get({ path: { id: view.session_id }, signal, throwOnError: true }),
           client.session.status({ signal, throwOnError: true }),
         ])
-        if (view.closed || native.generation(view.session_id) !== generation || session.error || session.data?.id !== view.session_id || session.data.parentID || status.error ||
-            [...pending.values()].some((item) => item.sessionID === view.session_id)) return view.response(rejected("native_state_changed"))
+        if (session.error || session.data?.id !== view.session_id || session.data.parentID || status.error)
+          return view.response(rejected("native_state_changed"))
+        let refusal = submission_refusal(view, generation, rejected)
+        if (refusal) return view.response(refusal)
         // OpenCode ends a turn shortly after its last answer is complete.
-        if ((status.data?.[view.session_id]?.type ?? "idle") !== "idle" || locally_busy(view.session_id))
-          return view.response(rejected("native_turn_busy"))
+        if ((status.data?.[view.session_id]?.type ?? "idle") !== "idle") return view.response(rejected("native_turn_busy"))
         let parts
         try { parts = await native_inputs(request.inputs, signal) }
         catch (error) { return view.response(rejected(error?.message?.startsWith("native_input_") ? error.message : "native_input_unavailable")) }
-        if (view.closed || native.generation(view.session_id) !== generation || !root(view.session_id))
-          return view.response(unavailable("native_state_changed"))
-        // Another view can submit or interrupt while a file is read, before
-        // OpenCode reports an event that changes the generation.
-        if (locally_busy(view.session_id)) return view.response(rejected("native_turn_busy"))
+        refusal = submission_refusal(view, generation, unavailable)
+        if (refusal) return view.response(refusal)
         if (request.note) parts.unshift({ type: "text", text: request.note, synthetic: true })
         mark()
         // OpenCode confirms a message before it reports the turn.
