@@ -254,15 +254,17 @@ export function create_legacy_chat(client, native) {
   const calls = new Map()
 
   const root = (id) => native.sessions().includes(id)
+  const ending_turn = (id) => ending.has(id) || interrupted.has(id)
   function submission_refusal(view, generation, on_change) {
     const id = view.session_id
     if (view.closed || !root(id) || !native.context(id) ||
         [...pending.values()].some((item) => item.sessionID === id)) return on_change("native_state_changed")
-    // Another view can start a turn during either wait. Once OpenCode reports
-    // it, the generation changes but the host can still retry after idle.
+    // Another view's turn can already be over. Its start distinguishes it
+    // from a permission change or an idle notification alone.
     const changed = native.generation(id) !== generation
     const turn = busy.get(id)
-    if (turn === "asked" || interrupted.has(id) || (changed && turn)) return rejected("native_turn_busy")
+    if (turn === "asked" || ending_turn(id) || (changed && turn) || native.turn_generation(id) > generation)
+      return rejected("native_turn_busy")
     if (changed) return on_change("native_state_changed")
   }
   // Nobody can sign in to a confined program or give it another key.
@@ -401,7 +403,7 @@ export function create_legacy_chat(client, native) {
       view.publish(native_records(view), native_requests(view), {
         history_complete: true, history_coverage: view.history_coverage, features,
         ...(needs_sign_in(view) ? { input_available: false, input_reason: "sign_in_required" }
-          : busy.get(view.session_id) || ending.has(view.session_id) || interrupted.has(view.session_id)
+          : busy.get(view.session_id) || ending_turn(view.session_id)
             ? { input_available: false, input_reason: "native_turn_busy" }
           : native.context(view.session_id) ? { input_available: true }
           : { input_available: false, input_reason: "native_turn_context_unavailable" }),

@@ -16,7 +16,7 @@ export async function create_session_wake(client, registration_file, conversatio
   let unknown_blocker_lost = false
 
   function record() {
-    return { status: "unknown", completed: false, blocked: new Set(), generation: 0,
+    return { status: "unknown", completed: false, blocked: new Set(), generation: 0, turn_generation: 0,
       incomplete: unknown_blocker_lost, revert: "null" }
   }
 
@@ -144,6 +144,7 @@ export async function create_session_wake(client, registration_file, conversatio
     sessions: () => [...sessions.keys()], selected: () => selected,
     context: (id) => sessions.get(id)?.incomplete ? undefined : sessions.get(id)?.context,
     generation: (id) => sessions.get(id)?.generation,
+    turn_generation: (id) => sessions.get(id)?.turn_generation,
   })
   const bridge = await create_wake_bridge({
     inspect: readiness,
@@ -210,6 +211,7 @@ export async function create_session_wake(client, registration_file, conversatio
         ...(variant !== undefined ? { variant } : {}),
       }
       record.turn_id = message.id
+      record.turn_generation = record.generation
       rich?.context_changed(input.sessionID)
     },
     before_model(input) { rich?.before_model(input.sessionID, input.agent) },
@@ -244,11 +246,19 @@ export async function create_session_wake(client, registration_file, conversatio
       if (event.type === "session.status") {
         record.status = properties.status?.type ?? "unknown"
         ++record.generation
+        // A whole turn can pass while a view reads an attachment. Idle must
+        // leave its start visible, but a failed answer is no reason to retry.
+        if (record.status === "busy") record.turn_generation = record.generation
       }
       if (event.type === "session.idle") { record.status = "idle"; ++record.generation }
-      if (event.type === "session.error") { record.completed = false; ++record.generation }
+      if (event.type === "session.error") {
+        record.completed = false
+        record.turn_generation = 0
+        ++record.generation
+      }
       if (event.type === "message.updated" && properties.info?.role === "assistant" &&
           properties.info.parentID === record.turn_id) {
+        if (properties.info.error) record.turn_generation = 0
         record.completed = properties.info.finish === "stop" &&
           Number.isFinite(properties.info.time?.completed) && !properties.info.error
       }

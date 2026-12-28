@@ -718,6 +718,66 @@ async function concurrent_views_contract() {
       for (const view of views) await view.until(({ state }) => state.input_available)
       prompts.length = aborts.length = 0
     }
+
+    // A whole answer can fit inside either wait. If OpenCode goes idle
+    // before reporting a failure, the host still has to wait for that report.
+    for (const wait of ["lookup", "read"]) {
+      const lookup = wait === "lookup"
+      const invalid = { disposition: lookup ? "rejected" : "unavailable", reason: "native_state_changed" }
+      for (const outcome of ["status", "completed", "ending", "finishing", "failed"]) {
+        const turn = `msg_${id(operation)}`, answer = turn + "_answer"
+        const report = defer()
+        const error = { name: "UnknownError", data: { message: "The answer failed." } }
+        const failure = () => native.event({ type: "session.error", properties: { sessionID, error } })
+        const message = extra => native.event({ type: "message.updated", properties: { info: {
+          id: answer, sessionID, parentID: turn, role: "assistant", time: { created: 1 }, ...extra } } })
+        const finish = result => message({ time: { created: 1, completed: 2 }, ...result })
+        const result = await delayed_picture(1, async () => {
+          assert.equal((await submit(2, { kind: "text", text: "Check the order" })).result.disposition, "accepted")
+          if (outcome === "status") { status("busy"); status("idle"); return }
+          native.chat_message({ sessionID }, { message: { id: turn, ...prompts[0].body } })
+          status("busy")
+          native.before_model({ sessionID, agent: "host" })
+          message()
+          if (outcome === "completed") finish({ finish: "stop" })
+          else if (outcome === "ending") answers.status = report.promise
+          else {
+            failure()
+            if (outcome === "failed") finish({ error })
+          }
+          status("idle")
+        }, lookup)
+        assert.equal(prompts.length, 1)
+        for (const view of views) await view.until(({ state }) => state.input_reason === "native_turn_busy")
+        if (outcome === "failed") assert.deepEqual(result, invalid)
+        else refusals[wait + "_" + outcome] = [result.disposition, result.reason]
+        if (outcome === "ending") {
+          failure()
+          report.resolve()
+          answers.status = undefined
+        }
+        if (outcome === "finishing") finish({ error })
+        for (const view of views) {
+          await view.until(({ state }) => state.input_available)
+          if (outcome !== "completed" && outcome !== "status")
+            assert([...view.records.values()].some(record => record.message_id === answer && record.state === "failed"))
+        }
+        prompts.length = 0
+      }
+
+      // A change of permission or an idle notification alone is no new turn.
+      assert.deepEqual(await delayed_picture(1, () => {
+        native.event({ type: "permission.asked", properties: { sessionID, id: "perm_open", title: "Check" } })
+      }, lookup), invalid)
+      native.event({ type: "permission.replied", properties: { sessionID, requestID: "perm_open" } })
+      assert.deepEqual(await delayed_picture(1, () => {
+        native.event({ type: "permission.asked", properties: { sessionID, id: "perm_order", title: "Check" } })
+        native.event({ type: "permission.replied", properties: { sessionID, requestID: "perm_order" } })
+      }, lookup), invalid)
+      assert.deepEqual(await delayed_picture(1, () => status("idle"), lookup), invalid)
+      assert.equal(prompts.length, 0)
+    }
+
     assert.equal((await submit(1, picture)).result.disposition, "accepted")
     assert.deepEqual(prompts.map(prompt => prompt.body.parts[0].url), ["data:image/png;base64,AQID"])
     status("idle")
@@ -743,7 +803,9 @@ async function concurrent_views_contract() {
     assert.deepEqual(changed, { disposition: "unavailable", reason: "native_state_changed" })
     assert.equal(prompts.length, 1)
     const busy = ["rejected", "native_turn_busy"]
-    assert.deepEqual(refusals, { interrupt: busy, pending: busy, message: busy, status: busy, both: busy, lookup: busy },
+    assert.deepEqual(refusals, { interrupt: busy, pending: busy, message: busy, status: busy, both: busy, lookup: busy,
+      lookup_status: busy, lookup_completed: busy, lookup_ending: busy, lookup_finishing: busy,
+      read_status: busy, read_completed: busy, read_ending: busy, read_finishing: busy },
       "the host needs native_turn_busy to retry a submission that crossed the start of a turn")
   } finally { for (const watch of watches) watch.socket.destroy(); await native.dispose() }
 }
