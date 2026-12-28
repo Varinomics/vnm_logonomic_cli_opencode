@@ -21,17 +21,21 @@ removed. Finite export still uses its separate SQLite/native-history contract.
 | Original `opencode-ai` server plugin | Its actually injected original SDK supplies one bounded `session.messages(limit: 200)` snapshot. Full native message/part events then update by native IDs. OpenCode stores a part's text when the part is complete, so the integration keeps the parts in progress for a view that opens in between, and nothing else of the conversation. A delta whose beginning it has not seen is left out; the complete part brings it. Complete native SessionUpdated info controls revert/clear filtering. | `session.promptAsync` preserves the previously observed native agent/model/variant and typed text/file parts. Live get/status and outstanding requests are checked before dispatch. |
 | Current `@opencode/cli` TUI | The native `data.session.message` loaded window and existing reactive selection effect supply content and hydration. `data.listen` runs after native store updates. There is no second history reader or sampling timer. | `session.prompt` adds a native User inbox item for the captured conversation, with `delivery: "queue"` and `resume: true`. Native queue rules own execution. |
 
-Both advertise `retained_window`, not complete historical coverage. Ordered
+The TUI reports `retained_window`. The original plugin reports `complete` when
+its snapshot covers the conversation in this launch and `retained_window`
+when the snapshot may omit earlier messages. Ordered
 Markdown/Mermaid, reasoning, tools and structured results preserve native message
 and block identities. The original SDK's human message ID and assistant parent
 ID group a turn; the current TUI rows expose no turn ID and leave that field
 empty. Large structured values and inline media
 become opaque resources. A provider URI is never interpreted as a host path.
-Media whose bytes are absent from the native loaded window remain explicitly
-unavailable. Host-selected input files are read once and sent as native data
-URIs, whatever their size: what is too large for the model, its provider refuses.
-A remote native server cannot reinterpret a host selection as a different file on
-its own machine.
+Media whose bytes are absent from the native loaded window or exceed the
+64 MiB limit of one `session-chat@2` resource remain explicitly unavailable
+in their own records. Each host-selected file must fit one such resource
+when OpenCode echoes the message. A larger file rejects the entire submission
+before dispatch with `native_input_capacity`. Files that fit are read once
+and sent as native data URIs so a remote server cannot reinterpret a host
+selection as a different file on its own machine.
 
 `session-chat-note@2` lets a host send a note for the model with a message. The
 original server plugin sends it as a `synthetic` text part, which OpenCode
@@ -42,8 +46,9 @@ with one is rejected as a whole.
 
 `session-chat-interrupt@1` ends the answer of the original server plugin with
 `session.abort`. While a confined OpenCode waits for a tool of the host, the
-plugin keeps the request back until OpenCode has the result, and refuses any
-further call from its `tool.execute.before` hook. The interruption of a message
+plugin keeps the request back until OpenCode has the result. From acceptance
+until OpenCode reports the turn idle, `tool.execute.before` refuses further
+calls even if the native abort fails. The interruption of a message
 that OpenCode has confirmed, but not begun to answer, waits until OpenCode asks
 the model, seen in the hook `chat.params`. When OpenCode is ended while it first
 loads something that an answer needs, it never answers such a message again.
@@ -161,14 +166,19 @@ renders supported apps through its official MCP Apps SDK bridge and sandbox.
 
 ## Bounds, package and qualification
 
-Managed assets include `logonomic_opencode_chat.mjs` alongside the existing
-bridge/wake/TUI modules; package capability is `session-chat@2`. Records retain at
-most 8 MiB / 16384 blocks and 128 pending requests. Pictures and files are resources
-and do not count with the records. Resources are capped at 64 MiB in any number, with
-32 KiB reads. The authenticated transport allows 128 views, 4096 used
-view identities and 1024 operation IDs per view. At most 32 operations per view
-can be pending. Private frames and queued writes are capped at 16 MiB. Capacity
-failure is explicit; no admitted operation ID is evicted to make room for a retry.
+Managed assets include `logonomic_opencode_chat.mjs` alongside the bridge,
+wake and TUI modules. The SDK's `session-chat@2` projection retains the native
+window's records and pending requests. A view can hold any number of resources,
+each up to 64 MiB, with reads of up to 32 KiB. Identical bytes with the same
+media type share a reference within a generation.
+
+The private bridge reads requests up to the runtime's `MAX_STRING_LENGTH`
+in bytes, including the newline. Outgoing events can carry complete native
+text blocks, including events queued while a view opens. The SDK delivers
+text to the host in chunks of up to 16 KiB on pages of up to 96 KiB.
+The authenticated transport allows 128 views, 4096 used view identities and
+1024 operation IDs per view. At most 32 operations per view can be pending.
+Capacity failure is explicit and admitted operation IDs remain reserved.
 
 `opencode_chat_native_tests` imports the packaged production bridge and both
 integration modules with deterministic native client/store implementations. It

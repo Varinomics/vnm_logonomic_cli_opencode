@@ -60,12 +60,9 @@ export async function create_wake_bridge(native, registration_file) {
 
   const rich_authority = (request) => `${request.instance_id}\0${request.provider_session_id}\0${request.transition_nonce}`
   function write_rich(socket, value) {
-    const bytes = `${JSON.stringify(value)}\n`
-    if (Buffer.byteLength(bytes, "utf8") > 16 * 1024 * 1024 || socket.writableLength + Buffer.byteLength(bytes, "utf8") > 16 * 1024 * 1024) {
-      socket.destroy()
-      return false
-    }
-    socket.write(bytes)
+    if (socket.destroyed) return false
+    // Private upserts carry complete native text. The SDK pages it for the host.
+    socket.write(`${JSON.stringify(value)}\n`)
     return true
   }
 
@@ -98,7 +95,6 @@ export async function create_wake_bridge(native, registration_file) {
       })
       let active = false
       const queued = []
-      let queued_bytes = 0
       const opened = await native.rich.open(payload, (value) => {
         if (held.closed) return
         if (active) {
@@ -106,8 +102,6 @@ export async function create_wake_bridge(native, registration_file) {
           if (value.unavailable) socket.end()
           return
         }
-        queued_bytes += Buffer.byteLength(JSON.stringify(value), "utf8")
-        if (queued_bytes > 16 * 1024 * 1024) { socket.destroy(); return }
         queued.push(value)
       })
       held.view = opened?.view
@@ -124,6 +118,7 @@ export async function create_wake_bridge(native, registration_file) {
         if (!write_rich(socket, value)) return
         if (value.unavailable) { socket.end(); return }
       }
+      queued.length = 0
       opened.start()
       return
     }
@@ -136,7 +131,7 @@ export async function create_wake_bridge(native, registration_file) {
     }
     if (request.operation === "chat-resource") {
       const result = await held.view.read_resource(payload)
-      write_rich(socket, result)
+      write_rich(socket, { result })
       socket.end()
       return
     }

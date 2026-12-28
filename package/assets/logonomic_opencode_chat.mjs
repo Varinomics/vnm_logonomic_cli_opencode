@@ -1,9 +1,9 @@
 import { createHash, randomBytes } from "node:crypto"
-import { readFile } from "node:fs/promises"
+import { open } from "node:fs/promises"
 import { basename, isAbsolute } from "node:path"
-import { native_chat_record_changes, native_error_sentence } from "./session_chat_native_endpoint.mjs"
+import { Native_chat_projection, native_error_sentence } from "./session_chat_native_endpoint.mjs"
 
-const max_state_bytes = 8 * 1024 * 1024
+// One file in OpenCode's echo is one session-chat resource.
 const max_resource_bytes = 64 * 1024 * 1024
 const max_data_bytes = 16384
 const history_window = 200
@@ -51,8 +51,14 @@ async function native_inputs(inputs, signal) {
     // These are host-selected input paths, not provider resource URIs. Send
     // captured bytes: a remote native server must not reinterpret a host path
     // as a different file on its own machine.
-    const content = await readFile(input.path, { signal })
-    result.push({ type: "file", mime, filename: basename(input.path), url: `data:${mime};base64,${content.toString("base64")}` })
+    const file = await open(input.path, "r")
+    try {
+      if ((await file.stat()).size > max_resource_bytes) throw new Error("native_input_capacity")
+      const content = await file.readFile({ signal })
+      // The file could have grown while it was being read.
+      if (content.length > max_resource_bytes) throw new Error("native_input_capacity")
+      result.push({ type: "file", mime, filename: basename(input.path), url: `data:${mime};base64,${content.toString("base64")}` })
+    } finally { await file.close() }
   }
   return result
 }
@@ -121,52 +127,18 @@ const without_bytes = (file, address) => typeof file[address] === "string" && fi
 
 // Every view is one immutable selection. The native integration supplies data;
 // this provider-owned projection never reads a database or transcript path.
-class Rich_view {
+class Rich_view extends Native_chat_projection {
   constructor(owner, id, session_id, emit) {
+    super(emit)
     this.owner = owner
     this.id = id
     this.session_id = session_id
-    this.emit = emit
-    this.records = new Map()
-    this.order = []
-    this.requests = new Map()
     this.native_requests = new Map()
-    this.resources = new Map()
-    this.resource_keys = new Map()
     this.shown_media = new Map()
-    this.added_resources = []
-    this.resource_size = 0
-    this.request_revision = 0
-    this.sequence = 0
     this.generation = 0
     this.widgets = new Map()
     this.widget_failures = new Map()
     this.loading_widgets = new Map()
-    this.closed = false
-    this.state = { history_complete: false, history_coverage: "retained_window", features: [], input_available: true }
-  }
-
-  resource(content, mime_type) {
-    const value = Buffer.isBuffer(content) ? Buffer.from(content) : Buffer.from(content, "utf8")
-    const key = hash(Buffer.concat([Buffer.from(mime_type), value]))
-    const previous = this.resource_keys.get(key)
-    if (previous) return previous
-    if (value.length > max_resource_bytes || this.resource_size + value.length > max_resource_bytes) throw new Error("native_chat_resource_capacity")
-    const reference = { id: randomBytes(16).toString("hex"), version: key, mime_type, byte_length: value.length }
-    this.resources.set(reference.id, { reference, value })
-    this.resource_keys.set(key, reference)
-    this.resource_size += value.length
-    this.added_resources.push(reference)
-    return reference
-  }
-
-  data(target, value) {
-    const encoded = JSON.stringify(value)
-    if (Buffer.byteLength(encoded, "utf8") > max_data_bytes) {
-      target.data = {}
-      target.data_resource = this.resource(encoded, "application/json")
-    } else target.data = value
-    return target
   }
 
   media(message, suffix, uri, mime, name) {
@@ -177,81 +149,49 @@ class Rich_view {
     const shown = this.shown_media.get(result.id)
     if (shown && shown.uri === uri && shown.mime === mime) { result.resource = shown.reference; return result }
     const match = typeof uri === "string" ? /^data:([^;,]+);base64,([A-Za-z0-9+/]*={0,2})$/.exec(uri) : undefined
-    if (!match || match[2].length % 4 !== 0 || Buffer.from(match[2], "base64").toString("base64") !== match[2]) {
-      result.data = { unavailable_reason: "native_media_bytes_unavailable", mime_type: mime ?? "application/octet-stream" }
+    // A native tool can supply a file too large for a resource. The rest of
+    // the answer and every earlier resource still belong to this view.
+    const oversized = match && Buffer.byteLength(match[2], "base64") > max_resource_bytes
+    const content = match && !oversized && match[2].length % 4 === 0 ? Buffer.from(match[2], "base64") : undefined
+    if (!content || content.toString("base64") !== match[2]) {
+      result.data = { unavailable_reason: oversized ? "native_chat_resource_capacity" : "native_media_bytes_unavailable",
+        mime_type: mime ?? "application/octet-stream" }
       return result
     }
-    result.resource = this.resource(Buffer.from(match[2], "base64"), mime || match[1])
+    result.resource = this.resource(content, mime || match[1])
     this.shown_media.set(result.id, { uri, mime, reference: result.resource })
     return result
   }
 
   pending(kind, native, data, available, reason = "native_response_unavailable", suffix = "") {
     const id = `request:${hash(`${kind}\0${native.sessionID}\0${native.id}\0${suffix}`)}`
-    const next = this.data({ id, revision: 1, kind, message_id: "", record_id: "",
+    this.native_requests.set(id, { native: copy(native), kind, suffix })
+    return this.data({ id, revision: 1, kind, message_id: "", record_id: "",
       title: label(native.title ?? native.action ?? ""), prompt: native.message ?? "", data: {},
       response_available: available, ...(!available ? { response_reason: reason } : {}) }, data)
-    const prior = this.requests.get(id)
-    next.revision = prior?.revision ?? ++this.request_revision
-    if (prior && JSON.stringify(next) !== JSON.stringify(prior)) next.revision = ++this.request_revision
-    this.native_requests.set(id, { native: copy(native), kind, suffix })
-    return next
   }
 
-  publish(next_records, next_requests, state, reset = false) {
-    if (this.closed) return
-    if (next_records.length > 16384 || bytes(next_records) > max_state_bytes || next_requests.length > 128) {
-      this.fail("native_chat_retained_capacity")
-      return
-    }
-    const changes = []
-    const next_ids = new Set(next_records.map((entry) => entry.id))
-    const next_request_ids = new Set(next_requests.map((entry) => entry.id))
-    for (const id of this.order) if (!next_ids.has(id)) changes.push({ kind: "remove", id })
-    for (const id of this.requests.keys()) if (!next_request_ids.has(id)) {
-      changes.push({ kind: "request_remove", id })
-      this.native_requests.delete(id)
-    }
-    const projected = native_chat_record_changes(next_records, this.records, this.order)
-    changes.push(...projected.changes)
-    for (const request of next_requests) if (JSON.stringify(this.requests.get(request.id)) !== JSON.stringify(request)) changes.push({ kind: "request_upsert", request })
-    this.records = projected.records
-    this.order = projected.order
-    this.requests = new Map(next_requests.map((entry) => [entry.id, entry]))
-    const changed_state = JSON.stringify(this.state) !== JSON.stringify(state)
-    this.state = state
-    if (!reset && !changes.length && !this.added_resources.length && !changed_state) return
-    this.emit({ sequence: ++this.sequence, reset, resources: this.added_resources.splice(0), changes, state })
+  publish(records, requests, state) {
+    super.publish(records, requests, state)
+    for (const id of this.native_requests.keys()) if (!this.requests.has(id)) this.native_requests.delete(id)
+    for (const id of this.shown_media.keys()) if (!this.records.has(id)) this.shown_media.delete(id)
   }
 
-  reset() {
+  retire_generation() {
     ++this.generation
-    this.records.clear(); this.order = []; this.requests.clear(); this.native_requests.clear()
-    this.resources.clear(); this.resource_keys.clear(); this.shown_media.clear(); this.added_resources = []; this.resource_size = 0
+    this.native_requests.clear(); this.shown_media.clear()
     this.widgets.clear(); this.widget_failures.clear(); this.loading_widgets.clear()
   }
 
-  fail(reason) {
-    if (!this.closed) this.emit({ sequence: ++this.sequence, changes: [], unavailable: reason })
-    this.close()
+  reset() {
+    super.reset()
+    this.retire_generation()
   }
 
   close() {
-    this.closed = true
-    ++this.generation
+    super.close()
+    this.retire_generation()
     this.owner.views.delete(this.id)
-    this.resources.clear(); this.resource_keys.clear(); this.shown_media.clear(); this.widgets.clear(); this.widget_failures.clear(); this.native_requests.clear()
-  }
-
-  read_resource(request) {
-    const held = this.resources.get(request.resource_id)
-    if (this.closed || !held || held.reference.version !== request.version || !Number.isSafeInteger(request.offset) ||
-        request.offset < 0 || request.offset > held.value.length || !Number.isSafeInteger(request.max_bytes) || request.max_bytes < 1 || request.max_bytes > 32768) {
-      return { result: { available: false, reason: "native_resource_unavailable" } }
-    }
-    const end = Math.min(request.offset + request.max_bytes, held.value.length)
-    return { result: { available: true, resource: held.reference, offset: request.offset,
-      bytes_base64: held.value.subarray(request.offset, end).toString("base64"), eof: end === held.value.length } }
   }
 
   response(result, generation = this.generation) {
@@ -267,8 +207,7 @@ class Rich_view {
       let resource
       try { resource = this.closed || generation !== this.generation ? revoked() : this.resource(encoded, "application/json") }
       catch (error) {
-        // A successful native mutation has already happened. Exhausting this
-        // view's resource budget retires its presentation, not that receipt.
+        // A native result too large for one resource still has a known receipt.
         if (error?.message !== "native_chat_resource_capacity") throw error
         resource = revoked()
         this.fail("native_chat_resource_capacity")
@@ -302,8 +241,8 @@ export function create_legacy_chat(client, native) {
   // The answers that have ended without saying how, by session. OpenCode is idle
   // before it has written down or reported why one failed.
   const ending = new Map()
-  // The answers that a person has ended, by session: "asked", then "told" when
-  // OpenCode has the request.
+  // An accepted interruption forbids more host tools until the answer ends.
+  // The next message must also wait for any abort still in flight.
   const interrupted = new Map()
   // The sessions for whose present answer OpenCode has asked the model. It loads
   // some things only when an answer first needs them. When that answer is ended
@@ -455,16 +394,15 @@ export function create_legacy_chat(client, native) {
             ? { input_available: false, input_reason: "native_turn_busy" }
           : native.context(view.session_id) ? { input_available: true }
           : { input_available: false, input_reason: "native_turn_context_unavailable" }),
-      }, reset)
+      })
     } catch (error) {
-      if (!reset && error?.message === "native_chat_resource_capacity") { capture(view, true); return }
       view.fail(error?.message === "native_chat_resource_capacity" ? error.message : "native_chat_projection_unavailable")
     }
   }
   function set_idle(id) {
     busy.set(id, false)
     asked_model.delete(id)
-    if (interrupted.get(id) === "asked") interrupted.delete(id)
+    if (interrupted.get(id) !== "sending") interrupted.delete(id)
   }
   function set_busy(id, value) {
     if (value) busy.set(id, value)
@@ -490,9 +428,15 @@ export function create_legacy_chat(client, native) {
   async function end_answer(id) {
     if (interrupted.get(id) !== "asked" || busy.get(id) !== true || !asked_model.has(id) ||
         [...calls.values()].some(({ session_id, refused }) => session_id === id && !refused)) return
-    interrupted.set(id, "told")
+    interrupted.set(id, "sending")
     try { await client.session.abort({ path: { id }, throwOnError: true }) } catch { /* The answer goes on. */ }
     await await_reports()
+    if (interrupted.get(id) !== "sending") return
+    // Even after a refused abort, only OpenCode's idle event ends the turn.
+    if (busy.get(id)) {
+      interrupted.set(id, "sent")
+      return
+    }
     interrupted.delete(id)
     for (const view of [...owner.views.values()]) if (view.session_id === id) capture(view)
   }
@@ -854,9 +798,9 @@ export function create_tui_chat(context, selection) {
       if (reset) view.reset()
       const content = records(view, rows, selected)
       if (loading && !rows.length) state.input_available = false, state.input_reason = "native_history_loading"
-      view.publish(content, requests(view), state, reset)
+      view.publish(content, requests(view), state)
     } catch (error) {
-      if (!reset && ["native_chat_resource_capacity", "native_widget_origin_changed"].includes(error?.message)) { capture(view, true); return }
+      if (!reset && error?.message === "native_widget_origin_changed") { capture(view, true); return }
       view.fail(error?.message === "native_chat_resource_capacity" ? error.message : "native_chat_projection_unavailable")
     }
   }

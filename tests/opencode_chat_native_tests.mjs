@@ -1,17 +1,19 @@
 import assert from "node:assert/strict"
 import { once } from "node:events"
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { mkdtemp, readFile, rm, truncate, writeFile } from "node:fs/promises"
 import { connect } from "node:net"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { createInterface } from "node:readline"
 import { pathToFileURL } from "node:url"
 
+const { create_wake_bridge } = await import(pathToFileURL(resolve(process.argv[2] ?? "package/assets/logonomic_opencode_bridge.mjs")))
 const { create_session_wake } = await import(pathToFileURL(resolve(process.argv[3] ?? "package/assets/logonomic_opencode_wake.mjs")))
 const { create_tui_integration } = await import(pathToFileURL(resolve(process.argv[4] ?? "package/assets/logonomic_opencode_tui.mjs")))
 const root = await mkdtemp(join(tmpdir(), "opencode-native-chat-"))
 const id = number => number.toString(16).padStart(32, "0")
 const nonce = "d".repeat(32)
+const resource_limit = 64 * 1024 * 1024
 const defer = () => { let resolve; const promise = new Promise(done => { resolve = done }); return { promise, resolve } }
 async function bounded(promise, message) {
   let timer
@@ -44,6 +46,7 @@ function projection(connection) {
       for (let count = 0; count < 30; ++count) {
         const event = await connection.next()
         assert.equal(event.sequence, ++sequence, "provider event order is contiguous")
+        assert.equal(event.unavailable, undefined)
         if (event.reset) { records.clear(); requests.clear(); resources.clear() }
         for (const resource of event.resources ?? []) resources.set(resource.id, resource)
         for (const change of event.changes) {
@@ -59,6 +62,34 @@ function projection(connection) {
       assert.fail("native condition did not settle within the finite event budget")
     },
   }
+}
+
+// A native update may arrive before the open receipt. Its full text belongs
+// on the private stream, where the SDK can later page it for the host.
+async function opening_frame_contract() {
+  const registration = join(root, "opening.json")
+  const text = "a".repeat(17 * 1024 * 1024)
+  const rich = {
+    open({ stream_id, conversation_id }, emit) {
+      const record = { id: "block", message_id: "message", turn_id: "", role: "assistant", phase: "unknown",
+        kind: "markdown", state: "in_progress", revision: 1, label: "", text, tool_call_id: "", data: {} }
+      emit({ sequence: 1, reset: true, changes: [{ kind: "upsert", record, after_id: "" }] })
+      return {
+        result: { available: true, stream_id, conversation_id, title: "", features: [], input_available: true },
+        view: { close() {} },
+        start: () => emit({ sequence: 2, changes: [{ kind: "append_text", id: record.id, revision: 2, text: "!" }] }),
+      }
+    },
+    dispose() {},
+  }
+  const bridge = await create_wake_bridge({ rich }, registration)
+  let watch
+  try {
+    const binding = JSON.parse(await readFile(registration, "utf8"))
+    watch = await open(binding, "chat-open", { stream_id: id(1), conversation_id: "ses_primary" })
+    assert.equal((await watch.next()).result.conversation_id, "ses_primary")
+    await projection(watch).until(({ records }) => records.get("block")?.text === text + "!")
+  } finally { watch?.socket.destroy(); await bridge.dispose() }
 }
 
 async function legacy_contract() {
@@ -128,13 +159,32 @@ async function legacy_contract() {
     event("session.status", { sessionID: "ses_primary", status: { type: "busy" } })
     event("session.status", { sessionID: "ses_primary", status: { type: "idle" } })
     await view.until(waits)
-    const long_text = "x".repeat(20 * 1024 * 1024)
+    const long_text = "x".repeat(20 * 1024 * 1024) + " Δ"
     assert.equal((await send(binding, "chat-submit", { ...input, operation_id: id(9),
       inputs: [{ kind: "text", text: long_text }] })).result.disposition, "accepted")
-    assert(prompts.pop().body.parts[0].text === long_text, "a long message reaches OpenCode whole")
+    const submitted = prompts.pop().body.parts[0]
+    assert(submitted.text === long_text, "a long message reaches OpenCode whole")
     await view.until(works)
+    const echo = { info: { id: "msg_long", role: "user", sessionID: "ses_primary", time: { created: 2 } },
+      parts: [{ ...submitted, id: "part_long", messageID: "msg_long", sessionID: "ses_primary" }] }
+    native_rows.push(echo)
+    event("message.updated", { info: echo.info })
+    event("message.part.updated", { part: echo.parts[0] })
+    const echoed = ({ records }) => [...records.values()].some(item =>
+      item.message_id === echo.info.id && item.role === "user" && item.text === long_text)
+    await view.until(echoed)
     event("session.status", { sessionID: "ses_primary", status: { type: "idle" } })
     await view.until(waits)
+    const reopened = await open(binding, "chat-open", { stream_id: id(10), conversation_id: "ses_primary" })
+    try {
+      assert.equal((await reopened.next()).result.conversation_id, "ses_primary")
+      const again = projection(reopened)
+      await again.until(echoed)
+      assert.equal(again.records.size, 3, "the earlier answer and the person's message are still there")
+    } finally { await reopened.close() }
+    native_rows.pop()
+    event("message.removed", { sessionID: "ses_primary", messageID: echo.info.id })
+    await view.until(({ records }) => records.size === 2)
     event("message.updated", { info: { ...native_rows[0].info, error: { name: "APIError", data: { statusCode: 401 } } } })
     const noted = { ...input, operation_id: id(7), note: "Order 3 was confirmed." }
     assert.equal((await send(binding, "chat-submit", noted)).result.disposition, "accepted",
@@ -175,7 +225,7 @@ async function legacy_contract() {
     current_revert = undefined
     event("session.updated", { info: { id: "ses_primary" } })
     await view.until(({ records, event }) => event.reset && records.size === 2)
-    assert.equal(snapshots, 1, "native revert/clear operates on held native data")
+    assert.equal(snapshots, 2, "only opening a view reads native history, including across revert and clear")
     event("message.part.delta", { sessionID: "ses_primary", messageID: "msg_10", partID: "part_2", field: "text", delta: "unsafe overlap" })
     event("message.part.updated", { part: { ...native_rows[0].parts[1], text: "The complete thought" } })
     await view.until(({ records }) => {
@@ -325,7 +375,7 @@ async function confined_program(config, { recent = [], variants = {}, offered = 
       if (!stored) throw { name: "NotFoundError", data: { message: "Session not found" } }
       return { data: { id: path.id, directory: stored_in } }
     },
-    status: async () => { await answers.status; return { data: {} } },
+    status: async () => { await answers.status; return { data: answers.busy ? { ses_confined: { type: "busy" } } : {} } },
     promptAsync: async request => { prompts.push(request); return {} },
     abort: async ({ path }) => { aborts.push(path.id); await answers.abort; return { data: true } },
   }, config: {
@@ -336,6 +386,104 @@ async function confined_program(config, { recent = [], variants = {}, offered = 
   const native = await create_session_wake(client, registration,
     { agent: "assistant", recent, variants, file: session_file, continues }, directory)
   return { native, created, prompts, aborts, answers, binding: JSON.parse(await readFile(registration, "utf8")) }
+}
+
+async function retained_window_contract() {
+  const sessionID = "ses_confined"
+  const info  = { id: "msg_1", role: "user", sessionID, time: { created: 1 } }
+  const parts = Array.from({ length: 16385 }, (_, number) =>
+    ({ id: `part_${number}`, messageID: info.id, sessionID, type: "text", text: String(number) }))
+  const { native, binding } = await confined_program({ model: "local/scripted" }, { messages: [{ info, parts }] })
+  let watch
+  try {
+    await send(binding, "chat-list", { limit: 32, cursor: "" })
+    native.event({ type: "session.created", properties: { info: { id: sessionID } } })
+    for (let number = 0; number < 129; ++number) {
+      native.event({ type: "permission.asked", properties: { id: `perm_${number}`, sessionID, title: "Read" } })
+    }
+    watch = await open(binding, "chat-open", { stream_id: id(1), conversation_id: sessionID })
+    assert.equal((await watch.next()).result.conversation_id, sessionID)
+    const view = projection(watch)
+    await view.until(({ state }) => state.history_complete)
+    assert.equal(view.records.size, parts.length)
+    assert.equal(view.requests.size, 129)
+  } finally { watch?.socket.destroy(); await native.dispose() }
+}
+
+// The session-chat resource limit applies to a single file. Native history can
+// contain that file, further attachments and repeated uses of the same bytes.
+async function attachment_contract() {
+  const { native, prompts, answers, binding } = await confined_program({ model: "local/scripted" })
+  const sessionID = "ses_confined"
+  const path = join(root, "capture.png")
+  let watch
+  const look = async number => {
+    watch = await open(binding, "chat-open", { stream_id: id(number), conversation_id: sessionID })
+    assert.equal((await watch.next()).result.conversation_id, sessionID)
+    const view = projection(watch)
+    await view.until(({ state }) => state.input_available)
+    return view
+  }
+  const read = async (number, reference, offset, max_bytes = 32768) => {
+    const { result } = await send(binding, "chat-resource", { stream_id: id(number), resource_id: reference.id,
+      version: reference.version, offset, max_bytes })
+    if (result.available) {
+      assert.deepEqual(result.resource, reference)
+      assert.equal(result.offset, offset)
+    }
+    return result
+  }
+  try {
+    await send(binding, "chat-list", { limit: 32, cursor: "" })
+    native.event({ type: "session.created", properties: { info: { id: sessionID } } })
+    const view = await look(1)
+    const send_picture = async number => {
+      const inputs = [{ kind: "image", path, mime_type: "image/png" }]
+      const { result } = await send(binding, "chat-submit", { stream_id: id(1), operation_id: id(number), inputs })
+      assert.equal(result.disposition, "accepted")
+      const info = { id: `msg_${number}`, role: "user", sessionID, time: { created: number } }
+      const part = { ...prompts.pop().body.parts[0], id: `part_${number}`, messageID: info.id, sessionID }
+      answers.messages.push({ info, parts: [part] })
+      native.event({ type: "message.updated", properties: { info } })
+      native.event({ type: "message.part.updated", properties: { part } })
+      native.event({ type: "session.status", properties: { sessionID, status: { type: "idle" } } })
+      await view.until(({ records, state }) => records.size === number && state.input_available)
+      return [...view.records.values()].at(-1).resource
+    }
+    await writeFile(path, Buffer.from([1, 2, 3]))
+    const small = await send_picture(1)
+    assert.deepEqual(await send_picture(2), small)
+    assert.equal(view.resources.size, 1)
+    await truncate(path, resource_limit)
+    const large = await send_picture(3)
+    assert.equal(large.byte_length, resource_limit)
+    assert.equal(view.resources.size, 2)
+    assert.equal((await read(1, small, 0)).bytes_base64, "AQID", "the first resource remains readable")
+    const first = await read(1, large, 0)
+    assert.equal(first.eof, false)
+    const chunk = Buffer.from(first.bytes_base64, "base64")
+    assert.equal(chunk.length, 32768)
+    assert.deepEqual(chunk.subarray(0, 3), Buffer.from([1, 2, 3]))
+    assert.equal((await read(1, large, 0, 32769)).available, false)
+    await watch.close()
+    const again = await look(2)
+    const pictures = [...again.records.values()].map(item => item.resource)
+    assert.deepEqual(pictures.map(item => item.byte_length), [3, 3, resource_limit])
+    assert.equal((await read(2, pictures[0], 0)).bytes_base64, "AQID")
+    const last = await read(2, pictures[2], resource_limit - 1)
+    assert.equal(last.eof, true)
+    assert.equal(last.bytes_base64, "AA==")
+
+    // A native answer can also supply files that no host submitted.
+    const info = { id: "msg_4", role: "assistant", sessionID, time: { created: 4, completed: 5 } }
+    const part = { id: "part_4", messageID: info.id, sessionID, type: "file", mime: "image/png",
+      url: `data:image/png;base64,${Buffer.alloc(resource_limit + 1).toString("base64")}` }
+    native.event({ type: "message.updated", properties: { info } })
+    native.event({ type: "message.part.updated", properties: { part } })
+    await again.until(({ records }) => records.size === 4)
+    assert.equal([...again.records.values()].at(-1).data.unavailable_reason, "native_chat_resource_capacity")
+    assert.equal((await read(2, pictures[0], 0)).bytes_base64, "AQID")
+  } finally { watch?.socket.destroy(); await native.dispose() }
 }
 
 // The oracle is what OpenCode 1.18.33 takes in its terminal, in
@@ -506,7 +654,8 @@ async function interrupted_contract() {
       id: `msg_${number}`, role, sessionID, time: { created: number }, ...rest } })
     const part = (number, name, value) => native_event("message.part.updated", { part: {
       id: `part_${name}`, messageID: `msg_${number}`, sessionID, ...value } })
-    const tool = (name, state) => part(2, name, { type: "tool", tool: "host_order", callID: `call_${name}`, state: { input: {}, ...state } })
+    const tool = (name, state, number = 2) => part(number, name,
+      { type: "tool", tool: "host_order", callID: `call_${name}`, state: { input: {}, ...state } })
     const interrupt = async () => (await send(binding, "chat-interrupt", { stream_id: id(1), operation_id: id(++operation) })).result
     const submit = async text => (await send(binding, "chat-submit",
       { stream_id: id(1), operation_id: id(++operation), inputs: [{ kind: "text", text }] })).result.disposition
@@ -585,9 +734,39 @@ async function interrupted_contract() {
 
     // The next answer is not ended by that.
     assert.equal(await submit("Thank you"), "accepted")
+    message(6, "user")
+    answers.busy = true
     status("busy")
+    asks_model()
+    message(7, "assistant", { parentID: "msg_6" })
     native.before_tool({ sessionID, callID: "call_third" })
     assert.deepEqual([aborts.length, prompts.length], [3, 4])
+
+    // The host's tool finishes before the abort. OpenCode can refuse the abort
+    // and continue the answer, but the person has already ended its tool use.
+    tool("third", { status: "running" }, 7)
+    const pending = defer()
+    answers.abort = pending.promise.then(() => { throw new Error("OpenCode could not end the answer") })
+    assert.equal((await interrupt()).disposition, "accepted")
+    assert.equal(aborts.length, 3)
+    tool("third", { status: "completed", output: "Confirmed" }, 7)
+    assert.equal(aborts.length, 4)
+    pending.resolve()
+    assert.equal(await submit("Wait until idle"), "rejected")
+    assert.throws(() => native.before_tool({ sessionID, callID: "call_fourth" }), /Nothing was done/,
+      "a rejected abort let the interrupted answer call another host tool")
+    tool("fourth", { status: "error", error: "The answer was ended before this call. Nothing was done." }, 7)
+    message(7, "assistant", { parentID: "msg_6", time: { created: 7, completed: 8 } })
+    answers.busy = false
+    status("idle")
+    await view.until(({ state, records }) => state.input_available &&
+      [...records.values()].some(item => item.tool_call_id === "call_fourth" && item.state === "cancelled"))
+    assert([...view.records.values()].some(item => item.tool_call_id === "call_third" && item.text === "Confirmed"))
+    assert.equal(await submit("Check the order"), "accepted")
+    status("busy")
+    asks_model()
+    native.before_tool({ sessionID, callID: "call_fifth" })
+    assert.deepEqual([aborts.length, prompts.length], [4, 5])
   } finally { watch?.socket.destroy(); await native.dispose() }
 }
 
@@ -738,6 +917,12 @@ async function tui_contract() {
       { kind: "image", path: attachment, mime_type: "image/png" }] }
     assert.equal((await send(binding, "chat-submit", { ...input, operation_id: id(33), note: "Order 3 was confirmed." })).result.reason,
       "native_note_unavailable", "a note never becomes part of the person's text")
+    await truncate(attachment, resource_limit + 1)
+    const oversized = (await send(binding, "chat-submit", { ...input, operation_id: id(34) })).result
+    assert.equal(oversized.disposition, "rejected", "an unrepresentable file reached OpenCode")
+    assert.equal(oversized.reason, "native_input_capacity")
+    assert.equal(prompts.length, 0)
+    await truncate(attachment, 3)
     assert.equal((await send(binding, "chat-submit", input)).result.disposition, "accepted")
     assert.equal(prompts[0].sessionID, "ses_primary", "terminal selection cannot retarget held chat")
     assert.deepEqual(prompts[0].files, [{ uri: "data:image/png;base64,AQID", name: "native-image.png" }],
@@ -767,5 +952,13 @@ async function tui_contract() {
   }
 }
 
-try { await legacy_contract(); await long_running_contract(); await pictures_contract(); await confined_model(); await confined_contract(); await interrupted_contract(); await continued_contract(); await tui_contract(); console.log("OpenCode native protocol fixtures passed (deterministic clients; no stock model turn).") }
+try {
+  for (const check of [opening_frame_contract, legacy_contract, long_running_contract, pictures_contract,
+    retained_window_contract, attachment_contract, confined_model, confined_contract, interrupted_contract,
+    continued_contract, tui_contract]) {
+    try { await check() }
+    catch (error) { console.error(check.name, error); process.exitCode = 1 }
+  }
+  if (!process.exitCode) console.log("OpenCode native protocol fixtures passed (deterministic clients; no stock model turn).")
+}
 finally { await rm(root, { recursive: true, force: true }) }
